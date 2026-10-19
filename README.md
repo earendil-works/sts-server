@@ -40,7 +40,9 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN` (on WebSocket upgrades 
 - `WS /listen[?silence=<s>]`: binary frames of 16 kHz mono PCM16LE microphone audio; text frames
   `{"type": "reset"}` and `{"type": "vad", "silence": <s>}`; replies `{"type": "ready", "sampleRate", "silence"}`,
   `{"type": "speech_start"}`, `{"type": "speech_end"}`, `{"type": "final", "text", "ms"}`. Utterances keep 750 ms of
-  audio before the detected speech start.
+  audio before the detected speech start. If a client stops sending in the middle of an utterance (a gated or muted
+  microphone), the utterance ends anyway once no audio has arrived for the pause plus 0.3 s; otherwise it would end
+  only when audio flows again, merged with what comes next. Same on `/room`.
 - End-of-speech pause, per connection on `/listen` and `/room`: `{"type": "vad", "silence": <seconds>}` (0.3-2.0)
   sets how long a pause ends an utterance, from the connection's next utterance on (an utterance in progress keeps
   the old value). Reply `{"type": "vad", "silence"}`; out of range or not a number:
@@ -97,6 +99,7 @@ One owner-controlled speech producer, many listeners, and people talking to each
 | `VOICE_VAD_THRESHOLD` | `0.5` | Silero speech threshold |
 | `VOICE_VAD_SILENCE` | `0.8` | seconds of silence that end an utterance (clients may override: `vad` message) |
 | `VOICE_VAD_PREROLL_MS` | `750` | audio kept before the detected speech start |
+| `VOICE_VAD_MIN_SPEECH` | `0.15` | seconds of speech before Silero reports it (shorter: shorter words count) |
 | `VOICE_ROOM_MAX_ROOMS`, `VOICE_ROOM_MAX_CONNECTIONS`, `VOICE_ROOM_MAX_TOTAL_CONNECTIONS`, `VOICE_ROOM_MAX_PUBLISHERS`, `VOICE_ROOM_MAX_PENDING` | 32, 16, 128, 8, 32 | room limits |
 | `VOICE_ROOM_HUMAN_QUEUE_S`, `VOICE_ROOM_MAX_BACKLOG_BYTES`, `VOICE_ROOM_SEND_TIMEOUT_S` | 1.0, 4194304, 10 | per-connection backpressure |
 | `PORT` | `8000` | listen port |

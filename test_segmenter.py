@@ -6,6 +6,8 @@ normal sentence, 2 s of silence (Supertonic 3 voice F1, fixed seed). Without pre
 with 750 ms the utterance reaches back past its onset, is a contiguous slice of the input (no duplicated samples),
 and Parakeet hears the first word.
 
+Stall test: a short word after which the client stops sending ends alone through flush(), not merged with the next.
+
 End-of-speech pause test: three sentences separated by 1.0 s pauses. The default 0.8 s splits at every pause, 1.5 s
 keeps one utterance, and set_silence(1.5) during the first sentence applies from the next utterance on.
 """
@@ -31,7 +33,7 @@ def config() -> sherpa_onnx.VadModelConfig:
     c.silero_vad.model = f"{MODELS}/silero_vad.onnx"
     c.silero_vad.threshold = 0.5
     c.silero_vad.min_silence_duration = 0.8
-    c.silero_vad.min_speech_duration = 0.25
+    c.silero_vad.min_speech_duration = 0.15
     c.silero_vad.max_speech_duration = 30
     c.silero_vad.window_size = 512
     c.sample_rate = SR
@@ -104,6 +106,29 @@ def pause_test(tts: Supertonic) -> None:
     print("pause ok")
 
 
+def stall_test(tts: Supertonic) -> None:
+    """A short word, then the client stops sending: flush() ends it alone; the next word is its own utterance."""
+    rng = np.random.default_rng(4)
+    okay = trim(resample(tts.sentence("Okay.", "M1", 1.05, "en"), tts.sample_rate))
+    later = trim(resample(tts.sentence("Deploy it.", "M1", 1.05, "en"), tts.sample_rate))
+    first = (np.concatenate([np.zeros(SR // 2), okay]) + rng.normal(0, 0.0005, SR // 2 + len(okay))).astype(np.float32)
+    segmenter = Segmenter(config(), 750)
+    utterances = [u for e, u in segmenter.accept(first) if u is not None]
+    assert segmenter.speaking and not utterances, "the word should be in progress when audio stops"
+    assert not segmenter.stalled(0.5) and segmenter.stalled(1.2), "stalled after the 0.8 s pause plus margin"
+    utterances = [u for e, u in segmenter.flush() if u is not None]
+    assert len(utterances) == 1 and not segmenter.speaking, "flush should end the utterance"
+    rest = np.concatenate([later, np.zeros(2 * SR)]).astype(np.float32)
+    second = [u for e, u in segmenter.accept(rest) if u is not None]
+    assert len(second) == 1, f"{len(second)} utterances after the stall"
+    from server import transcribe  # noqa: E402
+
+    heard = [transcribe(u) for u in utterances + second]
+    print(f"stall: flushed {heard[0]!r} alone, then {heard[1]!r}")
+    assert heard[0].lower().startswith("okay") and "deploy" not in heard[0].lower(), heard
+    print("stall ok")
+
+
 def main() -> int:
     np.random.seed(7)
     tts = Supertonic()
@@ -137,6 +162,7 @@ def main() -> int:
     assert text750.lower().startswith("okay"), f"first word missing: {text750!r}"
     print("pre-roll ok")
     pause_test(tts)
+    stall_test(tts)
     print("ok")
     return 0
 

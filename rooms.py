@@ -141,6 +141,8 @@ class Connection:
         self.closed = False
         self.closing: asyncio.Future | None = None
         self.segmenter = None
+        self.last_audio = 0.0
+        self.watcher: asyncio.Future | None = None
         self.silence: float | None = None  # end-of-speech pause for this connection's VAD; None: service default
         self.decoding: asyncio.Future | None = None
         self.talking = False
@@ -448,6 +450,8 @@ class Hub:
             connection.closed = True
             connection.wake.set()
             sender.cancel()
+            if connection.watcher is not None:
+                connection.watcher.cancel()
             room.connections.remove(connection)
             if connection.talking:
                 room.broadcast({"type": "talking", "participant": pid, "on": False})
@@ -517,8 +521,10 @@ class Hub:
             if room.publishers() >= self.limits.max_publishers_per_room:
                 return connection.error("too_many_publishers", "too many microphones in this room")
             connection.segmenter = self.make_segmenter(connection.silence)
+            connection.watcher = asyncio.ensure_future(self.watch(connection))
         if not connection.allow_mic(len(data) / 2 / MIC_RATE):
             return
+        connection.last_audio = time.monotonic()
         relayed = frame(KIND_HUMAN, connection.id, data)
         for other in room.connections:
             if other.id != connection.id:
@@ -526,6 +532,17 @@ class Hub:
         samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
         for event, utterance in connection.segmenter.accept(samples):
             self.on_speech(connection, event, utterance)
+
+    async def watch(self, connection: Connection) -> None:
+        """Ends an utterance whose audio stopped arriving (see Segmenter.flush)."""
+        while not connection.closed:
+            await asyncio.sleep(0.2)
+            idle = time.monotonic() - connection.last_audio
+            if connection.segmenter.stalled(idle):
+                print(f"room {connection.room.id}: {connection.id}/{connection.connection_id} audio stalled "
+                      f"{idle:.1f} s mid-utterance; ending it", flush=True)
+                for event, utterance in connection.segmenter.flush():
+                    self.on_speech(connection, event, utterance)
 
     def on_speech(self, connection: Connection, event: str, utterance: np.ndarray | None) -> None:
         connection.send_json({"type": event})

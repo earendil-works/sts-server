@@ -6,6 +6,9 @@ trigger detection is lost. The segmenter keeps a rolling copy of recent audio an
 the segment so it starts `preroll_ms` before the detection point. Audio sherpa already kept is not duplicated, and
 the pre-roll never reaches back into the previous utterance.
 
+If the client stops sending in the middle of an utterance, the server calls flush() after the pause plus a margin
+(stalled()), so the utterance still ends on time instead of merging with the next one.
+
 The end-of-speech pause (min_silence_duration) can change per connection with set_silence(). sherpa's detector
 cannot be reconfigured, so the segmenter builds a new one at the next point outside an utterance; sample indices stay
 continuous through an offset.
@@ -17,6 +20,7 @@ import sherpa_onnx
 WINDOW = 512
 MIN_SILENCE_S = 0.3
 MAX_SILENCE_S = 2.0
+STALL_MARGIN_S = 0.3
 
 
 class Segmenter:
@@ -55,6 +59,23 @@ class Segmenter:
         self.speaking = False
         self.snapshot: tuple[int, int, np.ndarray] | None = None  # (detection index, start index, audio)
         self.previous_end = 0
+
+    def stalled(self, idle_s: float) -> bool:
+        """Mid-utterance and no audio for longer than the end-of-speech pause (plus a margin)."""
+        return self.speaking and idle_s > self.silence + STALL_MARGIN_S
+
+    def flush(self) -> list[tuple[str, np.ndarray | None]]:
+        """Ends the current utterance as if silence had arrived. For clients that stop sending mid-utterance (a
+        gated or muted microphone): without it the utterance would only end, merged with whatever comes next,
+        once audio flows again."""
+        events: list[tuple[str, np.ndarray | None]] = []
+        step = np.zeros(self.sample_rate // 10, dtype=np.float32)
+        # Silero's speech probability decays over a few windows, then the pause must pass: at most pause + 1 s.
+        for _ in range(int((self.silence + 1.0) * 10)):
+            events += self.accept(step)
+            if not self.speaking:
+                break
+        return events
 
     def accept(self, samples: np.ndarray) -> list[tuple[str, np.ndarray | None]]:
         """Feeds 16 kHz float32 audio. Returns events: ("speech_start", None) and ("speech_end", utterance)."""

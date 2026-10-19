@@ -94,7 +94,7 @@ def vad_config(silence: float | None = None) -> sherpa_onnx.VadModelConfig:
     config.silero_vad.model = f"{MODELS}/silero_vad.onnx"
     config.silero_vad.threshold = float(os.environ.get("VOICE_VAD_THRESHOLD", "0.5"))
     config.silero_vad.min_silence_duration = silence or float(os.environ.get("VOICE_VAD_SILENCE", "0.8"))
-    config.silero_vad.min_speech_duration = 0.25
+    config.silero_vad.min_speech_duration = float(os.environ.get("VOICE_VAD_MIN_SPEECH", "0.15"))
     config.silero_vad.max_speech_duration = 30
     config.silero_vad.window_size = 512
     config.sample_rate = SAMPLE_RATE
@@ -386,33 +386,51 @@ async def listen(request: web.Request) -> web.StreamResponse:
             ms = round((time.monotonic() - started) * 1000)
             await socket.send_json({"type": "final", "text": text, "ms": ms})
 
-    await socket.send_json({"type": "ready", "sampleRate": SAMPLE_RATE, "silence": segmenter.silence})
-    async for message in socket:
-        if message.type == WSMsgType.TEXT:
-            try:
-                body = json.loads(message.data)
-                kind = body.get("type")
-            except (ValueError, AttributeError):
-                continue
-            if kind == "reset":
-                speaking = segmenter.speaking
-                segmenter.reset()
-                if speaking:
-                    await socket.send_json({"type": "speech_end"})
-            elif kind == "vad":
-                try:
-                    segmenter.set_silence(parse_silence(body.get("silence")))
-                    await socket.send_json({"type": "vad", "silence": segmenter.next_silence})
-                except ValueError as error:
-                    await socket.send_json({"type": "error", "code": "invalid_config", "message": str(error)})
-            continue
-        if message.type != WSMsgType.BINARY:
-            break
-        samples = np.frombuffer(message.data, dtype="<i2").astype(np.float32) / 32768.0
-        for event, utterance in segmenter.accept(samples):
+    async def emit(events: list) -> None:
+        nonlocal decoding
+        for event, utterance in events:
             await socket.send_json({"type": event})
             if utterance is not None:
                 decoding = asyncio.ensure_future(decode(utterance, decoding))
+
+    last_audio = time.monotonic()
+
+    async def watch() -> None:  # ends an utterance whose audio stopped arriving
+        while not socket.closed:
+            await asyncio.sleep(0.2)
+            if segmenter.stalled(time.monotonic() - last_audio):
+                print(f"listen: audio stalled {time.monotonic() - last_audio:.1f} s mid-utterance; ending it", flush=True)
+                await emit(segmenter.flush())
+
+    watcher = asyncio.ensure_future(watch())
+    await socket.send_json({"type": "ready", "sampleRate": SAMPLE_RATE, "silence": segmenter.silence})
+    try:
+        async for message in socket:
+            if message.type == WSMsgType.TEXT:
+                try:
+                    body = json.loads(message.data)
+                    kind = body.get("type")
+                except (ValueError, AttributeError):
+                    continue
+                if kind == "reset":
+                    speaking = segmenter.speaking
+                    segmenter.reset()
+                    if speaking:
+                        await socket.send_json({"type": "speech_end"})
+                elif kind == "vad":
+                    try:
+                        segmenter.set_silence(parse_silence(body.get("silence")))
+                        await socket.send_json({"type": "vad", "silence": segmenter.next_silence})
+                    except ValueError as error:
+                        await socket.send_json({"type": "error", "code": "invalid_config", "message": str(error)})
+                continue
+            if message.type != WSMsgType.BINARY:
+                break
+            last_audio = time.monotonic()
+            samples = np.frombuffer(message.data, dtype="<i2").astype(np.float32) / 32768.0
+            await emit(segmenter.accept(samples))
+    finally:
+        watcher.cancel()
     return socket
 
 
