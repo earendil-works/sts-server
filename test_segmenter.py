@@ -26,7 +26,7 @@ def config() -> sherpa_onnx.VadModelConfig:
     c = sherpa_onnx.VadModelConfig()
     c.silero_vad.model = f"{MODELS}/silero_vad.onnx"
     c.silero_vad.threshold = 0.5
-    c.silero_vad.min_silence_duration = 1.2
+    c.silero_vad.min_silence_duration = 0.8
     c.silero_vad.min_speech_duration = 0.25
     c.silero_vad.max_speech_duration = 30
     c.silero_vad.window_size = 512

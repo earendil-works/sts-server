@@ -84,7 +84,7 @@ One owner-controlled speech producer, many listeners, and people talking to each
 | `VOICE_POCKET_THREADS` | `2` | PyTorch threads for Pocket TTS |
 | `VOICE_TTS_STEPS` | `5` | Supertonic denoising steps |
 | `VOICE_VAD_THRESHOLD` | `0.5` | Silero speech threshold |
-| `VOICE_VAD_SILENCE` | `1.2` | seconds of silence that end an utterance |
+| `VOICE_VAD_SILENCE` | `0.8` | seconds of silence that end an utterance |
 | `VOICE_VAD_PREROLL_MS` | `750` | audio kept before the detected speech start |
 | `VOICE_ROOM_MAX_ROOMS`, `VOICE_ROOM_MAX_CONNECTIONS`, `VOICE_ROOM_MAX_TOTAL_CONNECTIONS`, `VOICE_ROOM_MAX_PUBLISHERS`, `VOICE_ROOM_MAX_PENDING` | 32, 16, 128, 8, 32 | room limits |
 | `VOICE_ROOM_HUMAN_QUEUE_S`, `VOICE_ROOM_MAX_BACKLOG_BYTES`, `VOICE_ROOM_SEND_TIMEOUT_S` | 1.0, 4194304, 10 | per-connection backpressure |

@@ -86,7 +86,7 @@ def vad_config() -> sherpa_onnx.VadModelConfig:
     config = sherpa_onnx.VadModelConfig()
     config.silero_vad.model = f"{MODELS}/silero_vad.onnx"
     config.silero_vad.threshold = float(os.environ.get("VOICE_VAD_THRESHOLD", "0.5"))
-    config.silero_vad.min_silence_duration = float(os.environ.get("VOICE_VAD_SILENCE", "1.2"))
+    config.silero_vad.min_silence_duration = float(os.environ.get("VOICE_VAD_SILENCE", "0.8"))
     config.silero_vad.min_speech_duration = 0.25
     config.silero_vad.max_speech_duration = 30
     config.silero_vad.window_size = 512
