@@ -75,7 +75,7 @@ def locate(audio: np.ndarray, u: np.ndarray) -> int:
 
 def pause_test(tts: Supertonic) -> None:
     rng = np.random.default_rng(2)
-    say = lambda text: trim(resample(tts.sentence(text, "F1", 1.05), tts.sample_rate))
+    say = lambda text: trim(resample(tts.sentence(text, "F1", 1.05, "en"), tts.sample_rate))
     a, b, c = say("Open the settings page."), say("Then pick a voice."), say("Save it when you are done.")
     pause = np.zeros(SR)  # 1.0 s
     audio = np.concatenate([np.zeros(SR), a, pause, b, pause, c, np.zeros(2 * SR)]).astype(np.float32)
@@ -107,8 +107,8 @@ def pause_test(tts: Supertonic) -> None:
 def main() -> int:
     np.random.seed(7)
     tts = Supertonic()
-    word = trim(resample(tts.sentence("Okay.", "F1", 1.05), tts.sample_rate)) * 0.03  # about -30 dB
-    rest = trim(resample(tts.sentence("Deploy the voice service to slayer now.", "F1", 1.05), tts.sample_rate))
+    word = trim(resample(tts.sentence("Okay.", "F1", 1.05, "en"), tts.sample_rate)) * 0.03  # about -30 dB
+    rest = trim(resample(tts.sentence("Deploy the voice service to slayer now.", "F1", 1.05, "en"), tts.sample_rate))
     rng = np.random.default_rng(1)
     parts = [np.zeros(int(1.5 * SR)), word, np.zeros(int(0.15 * SR)), rest, np.zeros(2 * SR)]
     audio = np.concatenate(parts).astype(np.float32)

@@ -18,21 +18,25 @@ Client -> service
           {"type": "vad", "silence"}                         pause that ends an utterance for this connection,
                                                              0.3-2.0 s, from its next utterance on; reply
                                                              {"type": "vad", "silence"} (also ?silence= on connect)
-          {"type": "config", "engine"?, "voice"?, "speed"?}  owner: room TTS settings (rules as POST /speak)
+          {"type": "config", "engine"?, "voice"?, "speed"?, "language"?}
+                                                             owner: room TTS settings (rules as POST /speak);
+                                                             omitted engine and voice keep the room's; omitted
+                                                             language keeps the room's if the engine has it
           {"type": "speak", "id", "text"}                    owner: queue an utterance; id [A-Za-z0-9_-]{1,64} is
                                                              stable, repeats (pending, playing or among the room's
                                                              last 256) are ignored
           {"type": "cancel", "id"?}                          owner: cancel one utterance, or all
 
 Service -> client, text
-  {"type": "welcome", "room", "you": member + {"connectionId"}, "members": [member], "tts": {"engine", "voice", "speed"},
-   "current": {"id", "engine", "voice", "sampleRate"} | null, "micSampleRate": 16000, "limits": {...}}
+  {"type": "welcome", "room", "you": member + {"connectionId"}, "members": [member], "tts": {"engine", "voice", "speed", "language"},
+   "current": {"id", "engine", "voice", "language", "sampleRate"} | null, "micSampleRate": 16000, "limits": {...}}
       member = {"id", "name", "role", "connections"}
   {"type": "member_joined" | "member_updated" | "member_left", "member": member}
                                                                    per participant id; updated: its tab count changed
-  {"type": "config", "engine", "voice", "speed"}                   room TTS settings changed
+  {"type": "config", "engine", "voice", "speed", "language"}       room TTS settings changed
   {"type": "speak_ack", "id", "duplicate"}                         to the sender of speak
-  {"type": "tts_start", "id", "engine", "voice", "sampleRate"}     to everyone, followed by kind-1 chunks
+  {"type": "tts_start", "id", "engine", "voice", "language", "sampleRate"}
+                                                                   to everyone, followed by kind-1 chunks
   {"type": "tts_done", "id", "cancelled"} | {"type": "tts_error", "id", "code": "synthesis_failed", "message"}
   {"type": "talking", "participant", "on"}                         a publisher's VAD started/stopped hearing speech
   {"type": "speech_start"} {"type": "speech_end"} {"type": "final", "text", "ms"}
@@ -247,6 +251,7 @@ class Utterance:
     engine: object
     voice: str
     speed: float | None
+    language: str
     stop: threading.Event = field(default_factory=threading.Event)
 
 
@@ -255,7 +260,7 @@ class Room:
         self.hub, self.id = hub, room_id
         self.connections: list[Connection] = []
         engine, voice = hub.resolve(None, None)
-        self.engine, self.voice, self.speed = engine, voice, None
+        self.engine, self.voice, self.speed, self.language = engine, voice, None, engine.default_language
         self.pending: deque[Utterance] = deque()
         self.current: Utterance | None = None
         self.current_rate = 0
@@ -273,7 +278,8 @@ class Room:
         return [self.member(pid) for pid in dict.fromkeys(c.id for c in self.connections)]
 
     def settings(self) -> dict:
-        return {"engine": self.engine.id, "voice": f"{self.engine.id}-{self.voice}", "speed": self.speed}
+        return {"engine": self.engine.id, "voice": f"{self.engine.id}-{self.voice}", "speed": self.speed,
+                "language": self.language}
 
     def broadcast(self, message: dict, skip: Connection | None = None) -> None:
         text = json.dumps(message)
@@ -285,13 +291,20 @@ class Room:
         return sum(1 for c in self.connections if c.segmenter is not None)
 
     def configure(self, body: dict) -> dict:
-        engine, voice = self.hub.resolve(body.get("engine"), body.get("voice"))
+        if body.get("engine") is None and body.get("voice") is None:
+            engine, voice = self.engine, self.voice  # e.g. only speed or language changes
+        else:
+            engine, voice = self.hub.resolve(body.get("engine"), body.get("voice"))
         speed = body.get("speed", self.speed)
         if speed is not None:
             speed = float(speed)
             if not 0.5 <= speed <= 2.0:
                 raise ValueError("invalid speed")
-        self.engine, self.voice, self.speed = engine, voice, speed
+        if body.get("language") is not None:
+            language = self.hub.resolve_language(engine, body["language"])
+        else:  # keep the room's language where the engine has it (older clients send no language)
+            language = self.language if self.language in engine.languages else engine.default_language
+        self.engine, self.voice, self.speed, self.language = engine, voice, speed, language
         return {"type": "config", **self.settings()}
 
     def speak(self, utterance_id: str, text: str) -> bool:
@@ -303,7 +316,7 @@ class Room:
         self.recent[utterance_id] = None
         while len(self.recent) > self.hub.limits.recent_ids:
             self.recent.popitem(last=False)
-        self.pending.append(Utterance(utterance_id, text, self.engine, self.voice, self.speed))
+        self.pending.append(Utterance(utterance_id, text, self.engine, self.voice, self.speed, self.language))
         self.wake.set()
         return True
 
@@ -325,14 +338,15 @@ class Room:
                 engine = utterance.engine
                 self.current_rate = engine.sample_rate
                 self.broadcast({"type": "tts_start", "id": utterance.id, "engine": engine.id,
-                                "voice": f"{engine.id}-{utterance.voice}", "sampleRate": engine.sample_rate})
+                                "voice": f"{engine.id}-{utterance.voice}", "language": utterance.language,
+                                "sampleRate": engine.sample_rate})
                 chunks: asyncio.Queue = asyncio.Queue()
                 done = object()
 
                 def produce(utterance: Utterance = utterance) -> None:
                     try:
                         for chunk in utterance.engine.stream(utterance.text, utterance.voice, utterance.speed,
-                                                             utterance.stop):
+                                                             utterance.stop, utterance.language):
                             loop.call_soon_threadsafe(chunks.put_nowait, chunk)
                     except Exception as error:
                         loop.call_soon_threadsafe(chunks.put_nowait, error)
@@ -362,8 +376,8 @@ class Room:
 
 class Hub:
     def __init__(self, *, resolve, pcm16, tts_pool, stt_pool, transcribe, make_segmenter, parse_silence,
-                 limits: Limits | None = None):
-        self.resolve, self.pcm16 = resolve, pcm16
+                 resolve_language, limits: Limits | None = None):
+        self.resolve, self.pcm16, self.resolve_language = resolve, pcm16, resolve_language
         self.tts_pool, self.stt_pool, self.transcribe = tts_pool, stt_pool, transcribe
         self.make_segmenter, self.parse_silence = make_segmenter, parse_silence
         self.limits = limits or Limits()
@@ -413,7 +427,7 @@ class Hub:
             "type": "welcome", "room": room_id, "you": {**room.member(pid), "connectionId": connection.connection_id}, "members": room.members(),
             "tts": room.settings(),
             "current": {"id": current.id, "engine": current.engine.id, "voice": f"{current.engine.id}-{current.voice}",
-                        "sampleRate": room.current_rate} if current else None,
+                        "language": current.language, "sampleRate": room.current_rate} if current else None,
             "micSampleRate": MIC_RATE, "limits": limits.public(),
         })
         room.broadcast({"type": "member_joined" if first_of_participant else "member_updated",

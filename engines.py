@@ -1,6 +1,6 @@
 """Text-to-speech engines of the p2 speech service. Each engine yields float32 mono chunks while it generates.
 
-- supertonic: Supertonic 3 (ONNX). Renders whole sentences; one chunk per sentence.
+- supertonic: Supertonic 3 (ONNX). Renders whole sentences; one chunk per sentence. 31 languages.
 - pocket: Kyutai Pocket TTS (PyTorch, CPU). Streams ~80 ms chunks while it generates.
 - kokoro: Kokoro 82M v1.0 (ONNX). One chunk per sentence.
 
@@ -45,16 +45,21 @@ class Engine:
     default_speed = 1.0
     voices: dict[str, str] = {}  # voice name -> display name
     default_voice = ""
+    languages: dict[str, str] = {"en": "English"}  # language code -> display name
+    default_language = "en"
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
 
-    def generate(self, text: str, voice: str, speed: float, stop: threading.Event) -> Iterator[np.ndarray]:
+    def generate(self, text: str, voice: str, speed: float, stop: threading.Event,
+                 language: str) -> Iterator[np.ndarray]:
         raise NotImplementedError
 
-    def stream(self, text: str, voice: str, speed: float | None, stop: threading.Event) -> Iterator[np.ndarray]:
+    def stream(self, text: str, voice: str, speed: float | None, stop: threading.Event,
+               language: str | None = None) -> Iterator[np.ndarray]:
         with self.lock:
-            for chunk in self.generate(text, voice, self.default_speed if speed is None else speed, stop):
+            for chunk in self.generate(text, voice, self.default_speed if speed is None else speed, stop,
+                                       language or self.default_language):
                 if stop.is_set():
                     return
                 if len(chunk):
@@ -64,16 +69,28 @@ class Engine:
 class SentenceEngine(Engine):
     """Engines that render a sentence at a time. Sentences after the first get a short leading pause."""
 
-    def sentence(self, text: str, voice: str, speed: float) -> np.ndarray:
+    def sentence(self, text: str, voice: str, speed: float, language: str) -> np.ndarray:
         raise NotImplementedError
 
-    def generate(self, text: str, voice: str, speed: float, stop: threading.Event) -> Iterator[np.ndarray]:
+    def generate(self, text: str, voice: str, speed: float, stop: threading.Event,
+                 language: str) -> Iterator[np.ndarray]:
         gap = np.zeros(int(self.sample_rate * SENTENCE_GAP_S), dtype=np.float32)
         for index, part in enumerate(sentences(text)):
             if stop.is_set():
                 return
-            audio = self.sentence(part, voice, speed).astype(np.float32, copy=False)
+            audio = self.sentence(part, voice, speed, language).astype(np.float32, copy=False)
             yield np.concatenate([gap, audio]) if index else audio
+
+
+# Supertonic 3's languages (supertonic_helper.AVAILABLE_LANGS without "na") with their own names, English first.
+SUPERTONIC_LANGUAGES = {
+    "en": "English", "ar": "العربية", "bg": "Български", "cs": "Čeština", "da": "Dansk", "de": "Deutsch",
+    "el": "Ελληνικά", "es": "Español", "et": "Eesti", "fi": "Suomi", "fr": "Français", "hi": "हिन्दी",
+    "hr": "Hrvatski", "hu": "Magyar", "id": "Bahasa Indonesia", "it": "Italiano", "ja": "日本語", "ko": "한국어",
+    "lt": "Lietuvių", "lv": "Latviešu", "nl": "Nederlands", "pl": "Polski", "pt": "Português", "ro": "Română",
+    "ru": "Русский", "sk": "Slovenčina", "sl": "Slovenščina", "sv": "Svenska", "tr": "Türkçe", "uk": "Українська",
+    "vi": "Tiếng Việt",
+}
 
 
 class Supertonic(SentenceEngine):
@@ -83,7 +100,7 @@ class Supertonic(SentenceEngine):
 
     def __init__(self) -> None:
         super().__init__()
-        from supertonic_helper import TextToSpeech, load_cfgs, load_text_processor, load_voice_style
+        from supertonic_helper import AVAILABLE_LANGS, TextToSpeech, load_cfgs, load_text_processor, load_voice_style
 
         base = f"{MODELS}/supertonic3"
         onnx = f"{base}/onnx"
@@ -96,9 +113,10 @@ class Supertonic(SentenceEngine):
         self.styles = {name: load_voice_style([f"{base}/voice_styles/{name}.json"]) for name in names}
         self.voices = {name: f"{'Female' if name[0] == 'F' else 'Male'} {name[1:]}" for name in names}
         self.default_voice = "F1"
+        self.languages = {code: name for code, name in SUPERTONIC_LANGUAGES.items() if code in AVAILABLE_LANGS}
 
-    def sentence(self, text: str, voice: str, speed: float) -> np.ndarray:
-        wav, duration = self.tts._infer([text], ["en"], self.styles[voice], self.steps, speed)
+    def sentence(self, text: str, voice: str, speed: float, language: str) -> np.ndarray:
+        wav, duration = self.tts._infer([text], [language], self.styles[voice], self.steps, speed)
         return wav[0, : int(self.sample_rate * duration[0].item())]
 
 
@@ -132,7 +150,7 @@ class Kokoro(SentenceEngine):
         self.voices = {name: label for name, label in KOKORO_VOICES.items() if name in available}
         self.default_voice = "af_heart"
 
-    def sentence(self, text: str, voice: str, speed: float) -> np.ndarray:
+    def sentence(self, text: str, voice: str, speed: float, language: str) -> np.ndarray:
         audio, _ = self.model.create(text, voice=voice, speed=speed, lang="en-gb" if voice[0] == "b" else "en-us")
         return audio
 
@@ -161,7 +179,8 @@ class Pocket(Engine):
         self.voices = {name: name.replace("_", " ").title() for name in self.states}
         self.default_voice = "alba"
 
-    def generate(self, text: str, voice: str, speed: float, stop: threading.Event) -> Iterator[np.ndarray]:
+    def generate(self, text: str, voice: str, speed: float, stop: threading.Event,
+                 language: str) -> Iterator[np.ndarray]:
         for chunk in self.model.generate_audio_stream(self.states[voice], text, stop=stop):
             yield chunk.numpy().reshape(-1)
 

@@ -4,27 +4,29 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN`. p2's voice plugin is t
 service through p2, which signs them in.
 
 GET  /health   -> {"ok": true}  (no auth)
-GET  /voices   -> {"engines": [{"id", "name", "streaming", "sampleRate", "voices": [{"id", "name"}]}],
-                   "default": {"engine", "voice"}}
+GET  /voices   -> {"engines": [{"id", "name", "streaming", "sampleRate", "voices": [{"id", "name"}],
+                                "languages": [{"id", "name"}], "defaultLanguage"}],
+                   "default": {"engine", "voice", "language"}}
                   Voice ids are "<engine>-<voice>" (for example "supertonic-F1", "pocket-alba", "kokoro-af_heart")
                   and match [A-Za-z0-9_-]{1,32}; each engine lists its default voice first. "streaming" is true for
                   engines that stream while they generate; the others deliver one chunk per sentence.
-POST /speak    {"text", "engine"?, "voice"?, "speed"?} -> audio/wav (16-bit mono) of the whole text
+POST /speak    {"text", "engine"?, "voice"?, "speed"?, "language"?} -> audio/wav (16-bit mono) of the whole text
                   voice: a voice id from /voices (it names the engine; engine, if given, must match). Without voice:
                   the engine's default voice; without either: the service default. speed: 0.5-2.0 (default 1.05 for
-                  Supertonic, 1.0 for Kokoro), ignored by Pocket TTS.
+                  Supertonic, 1.0 for Kokoro), ignored by Pocket TTS. language: one of the engine's languages
+                  (Supertonic: 31, Pocket and Kokoro: en), default the engine's defaultLanguage (en); unknown: 400.
 WS   /speak/stream  (primary text-to-speech interface)
-                  client -> server (text): {"type": "speak", "id", "text", "engine"?, "voice"?, "speed"?}
+                  client -> server (text): {"type": "speak", "id", "text", "engine"?, "voice"?, "speed"?, "language"?}
                                            {"type": "cancel", "id"?}   (no id: cancel everything)
                   server -> client (text): {"type": "ready"}
-                                           {"type": "start", "id", "engine", "voice", "sampleRate"}
+                                           {"type": "start", "id", "engine", "voice", "language", "sampleRate"}
                                            {"type": "done", "id", "cancelled", "firstChunkMs", "ms", "audioMs"}
                                            {"type": "error", "id"?, "error"}
                   server -> client (binary): one audio chunk = 1 byte n (id length), n bytes id (ASCII), then
                                            16-bit little-endian mono PCM at the request's sampleRate. The PCM may
                                            start at an odd offset: copy it before viewing it as Int16Array.
-                  id: [A-Za-z0-9_-]{1,64}, chosen by the client, unique among its pending requests. engine, voice
-                  and speed as for POST /speak. Requests run in order, one at a time per socket, each as fast as
+                  id: [A-Za-z0-9_-]{1,64}, chosen by the client, unique among its pending requests. engine, voice,
+                  speed and language as for POST /speak. Requests run in order, one at a time per socket, each as fast as
                   the engine generates: start, its chunks, then done, or error instead of done if synthesis fails.
                   A cancelled request (queued or running) gets done with cancelled: true and no further chunks.
                   Streaming engines send ~80 ms chunks while generating; the others one chunk per sentence.
@@ -144,9 +146,18 @@ def resolve(engine_id: object, voice: object) -> tuple[Engine, str]:
     return engine, (DEFAULT_VOICE if engine.id == DEFAULT_ENGINE else engine.default_voice)
 
 
-def parse_request(body: object) -> tuple[Engine, str, str, float | None]:
+def resolve_language(engine: Engine, language: object) -> str:
+    """A language code the engine supports; the engine's default when none is given."""
+    if language is None or language == "":
+        return engine.default_language
+    if not isinstance(language, str) or language not in engine.languages:
+        raise BadRequest(f"unknown language {language} for engine {engine.id}")
+    return language
+
+
+def parse_request(body: object) -> tuple[Engine, str, str, float | None, str]:
     if not isinstance(body, dict) or not isinstance(body.get("text"), str):
-        raise BadRequest("expected {text, voice?, engine?, speed?}")
+        raise BadRequest("expected {text, engine?, voice?, speed?, language?}")
     text = body["text"].strip()
     if not text or len(text) > MAX_TEXT:
         raise BadRequest("invalid text")
@@ -159,7 +170,7 @@ def parse_request(body: object) -> tuple[Engine, str, str, float | None]:
             raise BadRequest("invalid speed") from None
         if not 0.5 <= speed <= 2.0:
             raise BadRequest("invalid speed")
-    return engine, voice, text, speed
+    return engine, voice, text, speed, resolve_language(engine, body.get("language"))
 
 
 def pcm16(audio: np.ndarray) -> bytes:
@@ -195,21 +206,24 @@ async def voices(_request: web.Request) -> web.Response:
             "streaming": engine.streaming,
             "sampleRate": engine.sample_rate,
             "voices": [{"id": f"{engine.id}-{name}", "name": engine.voices[name]} for name in names],
+            "languages": [{"id": code, "name": name} for code, name in engine.languages.items()],
+            "defaultLanguage": engine.default_language,
         })
     return web.json_response(
-        {"engines": listed, "default": {"engine": DEFAULT_ENGINE, "voice": f"{DEFAULT_ENGINE}-{DEFAULT_VOICE}"}}
+        {"engines": listed, "default": {"engine": DEFAULT_ENGINE, "voice": f"{DEFAULT_ENGINE}-{DEFAULT_VOICE}",
+                                        "language": engines[DEFAULT_ENGINE].default_language}}
     )
 
 
 async def speak(request: web.Request) -> web.Response:
     try:
-        engine, voice, text, speed = parse_request(await request.json())
+        engine, voice, text, speed, language = parse_request(await request.json())
     except (BadRequest, ValueError) as error:
         return web.json_response({"error": str(error) or "invalid request"}, status=400)
     started = time.monotonic()
 
     def render() -> bytes:
-        return b"".join(pcm16(chunk) for chunk in engine.stream(text, voice, speed, threading.Event()))
+        return b"".join(pcm16(chunk) for chunk in engine.stream(text, voice, speed, threading.Event(), language))
 
     pcm = await asyncio.get_running_loop().run_in_executor(tts_pool, render)
     out = io.BytesIO()
@@ -235,6 +249,7 @@ class SpeakJob:
     voice: str
     text: str
     speed: float | None
+    language: str
     stop: threading.Event = field(default_factory=threading.Event)
 
 
@@ -256,7 +271,7 @@ async def speak_stream(request: web.Request) -> web.WebSocketResponse:
 
         def produce() -> None:
             try:
-                for chunk in job.engine.stream(job.text, job.voice, job.speed, job.stop):
+                for chunk in job.engine.stream(job.text, job.voice, job.speed, job.stop, job.language):
                     loop.call_soon_threadsafe(chunks.put_nowait, chunk)
             except Exception as error:  # reported to the client below
                 loop.call_soon_threadsafe(chunks.put_nowait, error)
@@ -267,7 +282,8 @@ async def speak_stream(request: web.Request) -> web.WebSocketResponse:
         samples = 0
         header = bytes([len(job.id)]) + job.id.encode()
         await send_json({"type": "start", "id": job.id, "engine": job.engine.id,
-                         "voice": f"{job.engine.id}-{job.voice}", "sampleRate": job.engine.sample_rate})
+                         "voice": f"{job.engine.id}-{job.voice}", "language": job.language,
+                         "sampleRate": job.engine.sample_rate})
         loop.run_in_executor(tts_pool, produce)
         failure = None
         while (item := await chunks.get()) is not done:
@@ -333,11 +349,11 @@ async def speak_stream(request: web.Request) -> web.WebSocketResponse:
                 await send_json({"type": "error", "id": job_id, "error": "duplicate id"})
                 continue
             try:
-                engine, voice, text, speed = parse_request(body)
+                engine, voice, text, speed, language = parse_request(body)
             except BadRequest as error:
                 await send_json({"type": "error", "id": job_id, "error": str(error)})
                 continue
-            job = SpeakJob(job_id, engine, voice, text, speed)
+            job = SpeakJob(job_id, engine, voice, text, speed, language)
             queued[job_id] = job
             jobs.put_nowait(job)
     finally:
@@ -401,7 +417,7 @@ async def listen(request: web.Request) -> web.StreamResponse:
 
 
 hub = Hub(resolve=resolve, pcm16=pcm16, tts_pool=tts_pool, stt_pool=stt_pool, transcribe=transcribe,
-          make_segmenter=new_segmenter, parse_silence=parse_silence)
+          make_segmenter=new_segmenter, parse_silence=parse_silence, resolve_language=resolve_language)
 
 app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
 app.add_routes(

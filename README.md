@@ -6,7 +6,7 @@ stream audio while they generate. One Python process (aiohttp), one Docker image
 
 | Engine | Id | Voices | Streams | First audio on slayer (i9-13900) | Real-time factor |
 |---|---|---|---|---|---|
-| Supertonic 3 (default) | `supertonic` | F1-F5, M1-M5 | one chunk per sentence | ~220 ms | 0.11 |
+| Supertonic 3 (default) | `supertonic` | F1-F5, M1-M5; 31 languages | one chunk per sentence | ~220 ms | 0.11 |
 | Kyutai Pocket TTS | `pocket` | 21 English voices | ~80 ms chunks | ~50-80 ms | 0.17 |
 | Kokoro 82M v1.0 | `kokoro` | 12 US/UK voices | one chunk per sentence | ~160-250 ms | 0.15 |
 
@@ -19,15 +19,18 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN` (on WebSocket upgrades 
 `server.py`'s docstring is the authoritative specification.
 
 - `GET /health` -> `{"ok": true}`
-- `GET /voices` -> `{"engines": [{"id", "name", "streaming", "sampleRate", "voices": [{"id", "name"}]}],
-  "default": {"engine", "voice"}}`. Voice ids are `<engine>-<voice>` (`supertonic-F1`, `pocket-alba`,
+- `GET /voices` -> `{"engines": [{"id", "name", "streaming", "sampleRate", "voices": [{"id", "name"}],
+  "languages": [{"id", "name"}], "defaultLanguage"}], "default": {"engine", "voice", "language"}}`. Languages are
+  ISO 639-1 codes with their own names (`{"id": "de", "name": "Deutsch"}`): Supertonic has 31 (English first), Pocket
+  TTS and Kokoro only `en`; every engine's `defaultLanguage` is `en`. Voice ids are `<engine>-<voice>` (`supertonic-F1`, `pocket-alba`,
   `kokoro-af_heart`) and match `[A-Za-z0-9_-]{1,32}`; each engine lists its default voice first.
-- `POST /speak` `{"text", "engine"?, "voice"?, "speed"?}` -> `audio/wav` (16-bit mono, the engine's sample rate) of
-  the whole text. `voice` is a voice id; `engine`, if also given, must match it. `speed` 0.5-2.0 (Pocket ignores it).
+- `POST /speak` `{"text", "engine"?, "voice"?, "speed"?, "language"?}` -> `audio/wav` (16-bit mono, the engine's sample rate) of
+  the whole text. `voice` is a voice id; `engine`, if also given, must match it. `speed` 0.5-2.0 (Pocket ignores it). `language` must be one of the engine's
+  (default: its `defaultLanguage`); an unknown one is a 400.
 - `WS /speak/stream`, the primary speech interface:
-  - client: `{"type": "speak", "id", "text", "engine"?, "voice"?, "speed"?}`, `{"type": "cancel", "id"?}` (no id:
+  - client: `{"type": "speak", "id", "text", "engine"?, "voice"?, "speed"?, "language"?}`, `{"type": "cancel", "id"?}` (no id:
     everything). `id` is `[A-Za-z0-9_-]{1,64}`, unique among the client's pending requests.
-  - server: `{"type": "ready"}`; per request `{"type": "start", "id", "engine", "voice", "sampleRate"}`, binary
+  - server: `{"type": "ready"}`; per request `{"type": "start", "id", "engine", "voice", "language", "sampleRate"}`, binary
     audio chunks, then `{"type": "done", "id", "cancelled", "firstChunkMs", "ms", "audioMs"}`, or
     `{"type": "error", "id"?, "error"}` instead of done.
   - binary chunk: 1 byte n (id length), n bytes id (ASCII), 16-bit little-endian mono PCM at the request's
@@ -62,7 +65,9 @@ One owner-controlled speech producer, many listeners, and people talking to each
   `X-Participant-Id` (`[A-Za-z0-9_-]{1,64}`, shared by an owner's tabs), `X-Participant-Name` (percent-encoded),
   `X-Participant-Role: owner|guest`. p2 rejects view-only guests before connecting. Any participant may create a room
   (with the service's default voice); a room disappears with its last connection.
-- Owner only: `{"type": "config", engine?, voice?, speed?}`, `{"type": "speak", id, text}` (stable utterance id;
+- Owner only: `{"type": "config", engine?, voice?, speed?, language?}` (omitted engine and voice keep the room's;
+  an omitted language keeps the room's if the engine has it, else the engine's default; `config`, `welcome.tts`,
+  `welcome.current` and `tts_start` carry `language`), `{"type": "speak", id, text}` (stable utterance id;
   repeats from other tabs or retries are acknowledged as duplicates and not spoken again), `{"type": "cancel", id?}`.
 - Agent speech is synthesized once and sent to every connection (`tts_start`, binary chunks, `tts_done`). Late joiners
   get the current utterance in `welcome` and its remaining chunks.
