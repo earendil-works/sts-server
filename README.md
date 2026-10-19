@@ -38,6 +38,41 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN` (on WebSocket upgrades 
   `{"type": "ready", "sampleRate"}`, `{"type": "speech_start"}`, `{"type": "speech_end"}`,
   `{"type": "final", "text", "ms"}`. Utterances keep 750 ms of audio before the detected speech start.
 
+- `WS /room`: voice rooms, see below.
+
+## Trust
+
+Only p2 holds `VOICE_TOKEN`; browsers never talk to this service directly. Every request must carry the Bearer token,
+and on `/room` the identity headers (`X-Room`, `X-Participant-Id`, `X-Participant-Name`, `X-Participant-Role`) are
+trusted only because of it: p2 strips any such headers a browser sends and sets them after authenticating the user.
+Anyone holding the token can claim any identity, so it must never reach a browser.
+
+## Voice rooms (`WS /room`)
+
+One owner-controlled speech producer, many listeners, and people talking to each other, relayed over WebSockets
+(no WebRTC, nothing recorded). `rooms.py`'s docstring is the full specification.
+
+- Identity from p2 on the upgrade: `X-Room: p2-<session>-<conversation>` (`^p2-[A-Za-z0-9_-]{3,160}$`),
+  `X-Participant-Id` (`[A-Za-z0-9_-]{1,64}`, shared by an owner's tabs), `X-Participant-Name` (percent-encoded),
+  `X-Participant-Role: owner|guest`. p2 rejects view-only guests before connecting. Any participant may create a room
+  (with the service's default voice); a room disappears with its last connection.
+- Owner only: `{"type": "config", engine?, voice?, speed?}`, `{"type": "speak", id, text}` (stable utterance id;
+  repeats from other tabs or retries are acknowledged as duplicates and not spoken again), `{"type": "cancel", id?}`.
+- Agent speech is synthesized once and sent to every connection (`tts_start`, binary chunks, `tts_done`). Late joiners
+  get the current utterance in `welcome` and its remaining chunks.
+- Microphones: clients send 16 kHz PCM16 frames as on `/listen`. Each publishing connection has its own VAD and
+  Parakeet; `speech_start`/`speech_end`/`final` go only to it (p2 posts finals as attributed chat messages), and
+  everyone gets `talking` events. The audio is relayed to all other participants, never back to the speaker's tabs.
+- Binary frames from the service: `kind u8, n u8, id, [pad to even], PCM16LE`; kind 1 = agent speech (id = utterance
+  id, rate from `tts_start`), kind 2 = human (id = participant id, 16 kHz). Streams are not mixed: clients play each id
+  on its own schedule.
+- Errors: `{"type": "error", "code", "message", "id"?}`; rejected upgrades return HTTP 400/503 `{"code", "message"}`.
+- Limits: 32 rooms, 16 connections per room, 128 in total, 8 microphones per room, 32 pending utterances, mic frames up
+  to 16000 bytes at real time plus a 2 s burst (excess dropped, 10 s excess closes with 1008). Each connection has its
+  own outgoing queue: relayed human audio beyond 1 s is dropped oldest first; agent speech and events are never
+  dropped, but a backlog over 4 MB or a send stalled for 10 s closes the connection (1013, or a TCP reset if even the
+  close frame cannot be sent).
+
 ## Configuration (environment)
 
 | Variable | Default | Meaning |
@@ -51,6 +86,8 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN` (on WebSocket upgrades 
 | `VOICE_VAD_THRESHOLD` | `0.5` | Silero speech threshold |
 | `VOICE_VAD_SILENCE` | `1.2` | seconds of silence that end an utterance |
 | `VOICE_VAD_PREROLL_MS` | `750` | audio kept before the detected speech start |
+| `VOICE_ROOM_MAX_ROOMS`, `VOICE_ROOM_MAX_CONNECTIONS`, `VOICE_ROOM_MAX_TOTAL_CONNECTIONS`, `VOICE_ROOM_MAX_PUBLISHERS`, `VOICE_ROOM_MAX_PENDING` | 32, 16, 128, 8, 32 | room limits |
+| `VOICE_ROOM_HUMAN_QUEUE_S`, `VOICE_ROOM_MAX_BACKLOG_BYTES`, `VOICE_ROOM_SEND_TIMEOUT_S` | 1.0, 4194304, 10 | per-connection backpressure |
 | `PORT` | `8000` | listen port |
 
 ## Build, test, deploy

@@ -31,6 +31,8 @@ WS   /speak/stream  (primary text-to-speech interface)
 WS   /listen   binary frames: 16 kHz mono PCM16LE microphone audio; text frames: {"type": "reset"}
                   replies: {"type": "ready"}, {"type": "speech_start"}, {"type": "speech_end"},
                   {"type": "final", "text", "ms"}
+WS   /room     voice rooms: one owner-controlled speech producer, many listeners, relayed human microphones.
+                  Identity comes from headers set by p2. rooms.py's docstring specifies the protocol.
 """
 
 import asyncio
@@ -50,6 +52,7 @@ import sherpa_onnx
 from aiohttp import WSMsgType, web
 
 from engines import VOICE_PATTERN, Engine, load_engines
+from rooms import Hub
 from segmenter import Segmenter
 
 MODELS = os.environ.get("VOICE_MODELS", "/models")
@@ -360,6 +363,9 @@ async def listen(request: web.Request) -> web.WebSocketResponse:
     return socket
 
 
+hub = Hub(resolve=resolve, pcm16=pcm16, tts_pool=tts_pool, stt_pool=stt_pool, transcribe=transcribe,
+          make_segmenter=lambda: Segmenter(vad_config(), VAD_PREROLL_MS))
+
 app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
 app.add_routes(
     [
@@ -368,6 +374,7 @@ app.add_routes(
         web.post("/speak", speak),
         web.get("/speak/stream", speak_stream),
         web.get("/listen", listen),
+        web.get("/room", hub.handle),
     ]
 )
 

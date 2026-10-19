@@ -1,6 +1,6 @@
 # AGENTS.md
 
-- This is p2's speech service: `server.py` (HTTP/WebSocket API, auth), `engines.py` (text-to-speech engines),
+- This is p2's speech service: `server.py` (HTTP/WebSocket API, auth), `rooms.py` (voice rooms), `engines.py` (TTS engines),
   `segmenter.py` (VAD with pre-roll), `supertonic_helper.py` (vendored, keep close to upstream).
 - `server.py`'s docstring is the API specification; update it and README.md together with any API change.
 - Never commit tokens, `.env` files, models or generated audio. Models are fetched in the Dockerfile.

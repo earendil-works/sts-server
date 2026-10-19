@@ -44,7 +44,7 @@ for name in POCKET_VOICES:
     export_model_state(model.get_state_for_audio_prompt(name), f"/models/pocket/{name}.safetensors")
 PY
 
-COPY segmenter.py server.py test_segmenter.py ./
+COPY segmenter.py rooms.py server.py test_segmenter.py ./
 ENV PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1
 EXPOSE 8000
 CMD ["python", "server.py"]
