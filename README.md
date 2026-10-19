@@ -1,0 +1,80 @@
+# sts-server
+
+Speech service for [p2](https://github.com/earendil-works/pi-private/tree/private/apps/p2)'s voice mode. It runs on
+CPU only: speech to text with Silero VAD and Parakeet TDT 0.6B v3, and text to speech with selectable engines that
+stream audio while they generate. One Python process (aiohttp), one Docker image, models baked in at build time.
+
+| Engine | Id | Voices | Streams | First audio on slayer (i9-13900) | Real-time factor |
+|---|---|---|---|---|---|
+| Supertonic 3 (default) | `supertonic` | F1-F5, M1-M5 | one chunk per sentence | ~220 ms | 0.11 |
+| Kyutai Pocket TTS | `pocket` | 21 English voices | ~80 ms chunks | ~50-80 ms | 0.17 |
+| Kokoro 82M v1.0 | `kokoro` | 12 US/UK voices | one chunk per sentence | ~160-250 ms | 0.15 |
+
+Rejected after benchmarks on the same CPU: NeuTTS Air (real-time factor 0.9-1.2, 1.5-3 s to the first chunk) and
+Qwen3-TTS 0.6B through qwen3-tts.cpp (slower than real time on CPU).
+
+## API
+
+Every request needs `Authorization: Bearer $VOICE_TOKEN` (on WebSocket upgrades too), except `GET /health`.
+`server.py`'s docstring is the authoritative specification.
+
+- `GET /health` -> `{"ok": true}`
+- `GET /voices` -> `{"engines": [{"id", "name", "streaming", "sampleRate", "voices": [{"id", "name"}]}],
+  "default": {"engine", "voice"}}`. Voice ids are `<engine>-<voice>` (`supertonic-F1`, `pocket-alba`,
+  `kokoro-af_heart`) and match `[A-Za-z0-9_-]{1,32}`; each engine lists its default voice first.
+- `POST /speak` `{"text", "engine"?, "voice"?, "speed"?}` -> `audio/wav` (16-bit mono, the engine's sample rate) of
+  the whole text. `voice` is a voice id; `engine`, if also given, must match it. `speed` 0.5-2.0 (Pocket ignores it).
+- `WS /speak/stream`, the primary speech interface:
+  - client: `{"type": "speak", "id", "text", "engine"?, "voice"?, "speed"?}`, `{"type": "cancel", "id"?}` (no id:
+    everything). `id` is `[A-Za-z0-9_-]{1,64}`, unique among the client's pending requests.
+  - server: `{"type": "ready"}`; per request `{"type": "start", "id", "engine", "voice", "sampleRate"}`, binary
+    audio chunks, then `{"type": "done", "id", "cancelled", "firstChunkMs", "ms", "audioMs"}`, or
+    `{"type": "error", "id"?, "error"}` instead of done.
+  - binary chunk: 1 byte n (id length), n bytes id (ASCII), 16-bit little-endian mono PCM at the request's
+    `sampleRate`. The PCM may start at an odd offset; copy it before viewing it as `Int16Array`.
+  - Requests run in order, one at a time per socket, as fast as the engine generates. A cancelled request gets
+    `done` with `cancelled: true` and no further chunks.
+- `WS /listen`: binary frames of 16 kHz mono PCM16LE microphone audio, text frame `{"type": "reset"}`; replies
+  `{"type": "ready", "sampleRate"}`, `{"type": "speech_start"}`, `{"type": "speech_end"}`,
+  `{"type": "final", "text", "ms"}`. Utterances keep 750 ms of audio before the detected speech start.
+
+## Configuration (environment)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOICE_TOKEN` | required | Bearer token |
+| `VOICE_ENGINES` | `supertonic,pocket,kokoro` | engines to load |
+| `VOICE_DEFAULT_ENGINE`, `VOICE_DEFAULT` | `supertonic`, its default voice | service default (voice as a bare name) |
+| `VOICE_TTS_THREADS` | `8` | ONNX Runtime threads per Supertonic/Kokoro session (no spin-waiting) |
+| `VOICE_POCKET_THREADS` | `2` | PyTorch threads for Pocket TTS |
+| `VOICE_TTS_STEPS` | `5` | Supertonic denoising steps |
+| `VOICE_VAD_THRESHOLD` | `0.5` | Silero speech threshold |
+| `VOICE_VAD_SILENCE` | `1.2` | seconds of silence that end an utterance |
+| `VOICE_VAD_PREROLL_MS` | `750` | audio kept before the detected speech start |
+| `PORT` | `8000` | listen port |
+
+## Build, test, deploy
+
+```sh
+docker build -t sts-server .
+docker run --rm sts-server python test_segmenter.py   # VAD pre-roll test
+docker run --rm -e VOICE_TOKEN=... -p 127.0.0.1:8011:8000 sts-server
+```
+
+The image is about 3.8 GB (PyTorch CPU for Pocket TTS, models included) and needs no network at runtime. On slayer the
+service runs from `~/voice.mariozechner.at` (`docker-compose.yml` with caddy labels for https://voice.mariozechner.at,
+token in `.env`, never committed): build the image from a checkout of this repo, then `docker compose up -d` there.
+Browsers never reach the service directly; p2 proxies it for the signed-in owner.
+
+## Model and code licenses
+
+Models are downloaded during the image build and are not part of this repository.
+
+- Supertonic 3 (Supertone): model under OpenRAIL; `supertonic_helper.py` is vendored from
+  [supertone-inc/supertonic](https://github.com/supertone-inc/supertonic) (MIT).
+- Pocket TTS (Kyutai), `kyutai/pocket-tts-without-voice-cloning`: CC BY 4.0; package `pocket-tts` (MIT). Voice
+  prompts come from [kyutai/tts-voices](https://huggingface.co/kyutai/tts-voices) with per-dataset licenses (VCTK and
+  voice-zero CC BY 4.0, voice donations CC0, Expresso and EARS voices such as `cosette` and `jean` CC BY-NC 4.0).
+- Kokoro 82M v1.0 (hexgrad): Apache 2.0; ONNX export and `kokoro-onnx` by thewh1teagle (MIT).
+- Parakeet TDT 0.6B v3 (NVIDIA), int8 export by sherpa-onnx: CC BY 4.0.
+- Silero VAD: MIT. sherpa-onnx: Apache 2.0.

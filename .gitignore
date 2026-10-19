@@ -1,0 +1,10 @@
+.env
+*.env
+__pycache__/
+*.pyc
+models/
+*.onnx
+*.gguf
+*.safetensors
+*.wav
+*.mp3
