@@ -28,9 +28,14 @@ WS   /speak/stream  (primary text-to-speech interface)
                   the engine generates: start, its chunks, then done, or error instead of done if synthesis fails.
                   A cancelled request (queued or running) gets done with cancelled: true and no further chunks.
                   Streaming engines send ~80 ms chunks while generating; the others one chunk per sentence.
-WS   /listen   binary frames: 16 kHz mono PCM16LE microphone audio; text frames: {"type": "reset"}
-                  replies: {"type": "ready"}, {"type": "speech_start"}, {"type": "speech_end"},
-                  {"type": "final", "text", "ms"}
+WS   /listen[?silence=<s>]
+                  binary frames: 16 kHz mono PCM16LE microphone audio
+                  text frames: {"type": "reset"}; {"type": "vad", "silence": <s>} sets the pause that ends an
+                  utterance for this connection, 0.3-2.0 s (default VOICE_VAD_SILENCE, 0.8), from the next utterance
+                  on; replies {"type": "vad", "silence"}, or {"type": "error", "code": "invalid_config", "message"}.
+                  ?silence= sets it at connect (invalid: HTTP 400 {"code": "invalid_config", "message"}).
+                  replies: {"type": "ready", "sampleRate", "silence"}, {"type": "speech_start"},
+                  {"type": "speech_end"}, {"type": "final", "text", "ms"}
 WS   /room     voice rooms: one owner-controlled speech producer, many listeners, relayed human microphones.
                   Identity comes from headers set by p2. rooms.py's docstring specifies the protocol.
 """
@@ -53,7 +58,7 @@ from aiohttp import WSMsgType, web
 
 from engines import VOICE_PATTERN, Engine, load_engines
 from rooms import Hub
-from segmenter import Segmenter
+from segmenter import MAX_SILENCE_S, MIN_SILENCE_S, Segmenter
 
 MODELS = os.environ.get("VOICE_MODELS", "/models")
 TOKEN = os.environ["VOICE_TOKEN"]
@@ -82,11 +87,11 @@ stt_pool = ThreadPoolExecutor(max_workers=2)
 tts_pool = ThreadPoolExecutor(max_workers=4)
 
 
-def vad_config() -> sherpa_onnx.VadModelConfig:
+def vad_config(silence: float | None = None) -> sherpa_onnx.VadModelConfig:
     config = sherpa_onnx.VadModelConfig()
     config.silero_vad.model = f"{MODELS}/silero_vad.onnx"
     config.silero_vad.threshold = float(os.environ.get("VOICE_VAD_THRESHOLD", "0.5"))
-    config.silero_vad.min_silence_duration = float(os.environ.get("VOICE_VAD_SILENCE", "0.8"))
+    config.silero_vad.min_silence_duration = silence or float(os.environ.get("VOICE_VAD_SILENCE", "0.8"))
     config.silero_vad.min_speech_duration = 0.25
     config.silero_vad.max_speech_duration = 30
     config.silero_vad.window_size = 512
@@ -96,6 +101,21 @@ def vad_config() -> sherpa_onnx.VadModelConfig:
 
 
 VAD_PREROLL_MS = float(os.environ.get("VOICE_VAD_PREROLL_MS", "750"))
+
+
+def parse_silence(value: object) -> float:
+    """End-of-speech pause requested by a client ({"type": "vad", "silence"} or ?silence=), 0.3-2.0 s."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("silence must be a number of seconds") from None
+    if not MIN_SILENCE_S <= seconds <= MAX_SILENCE_S:
+        raise ValueError(f"silence must be {MIN_SILENCE_S}-{MAX_SILENCE_S} s")
+    return seconds
+
+
+def new_segmenter(silence: float | None = None) -> Segmenter:
+    return Segmenter(vad_config(silence), VAD_PREROLL_MS)
 
 
 class BadRequest(Exception):
@@ -327,10 +347,16 @@ async def speak_stream(request: web.Request) -> web.WebSocketResponse:
     return socket
 
 
-async def listen(request: web.Request) -> web.WebSocketResponse:
+async def listen(request: web.Request) -> web.StreamResponse:
+    silence = None
+    if "silence" in request.query:
+        try:
+            silence = parse_silence(request.query["silence"])
+        except ValueError as error:
+            return web.json_response({"code": "invalid_config", "message": str(error)}, status=400)
     socket = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
     await socket.prepare(request)
-    segmenter = Segmenter(vad_config(), VAD_PREROLL_MS)
+    segmenter = new_segmenter(silence)
     loop = asyncio.get_running_loop()
     # Finals go out in utterance order even when a later one decodes faster.
     decoding: asyncio.Future | None = None
@@ -344,14 +370,25 @@ async def listen(request: web.Request) -> web.WebSocketResponse:
             ms = round((time.monotonic() - started) * 1000)
             await socket.send_json({"type": "final", "text": text, "ms": ms})
 
-    await socket.send_json({"type": "ready", "sampleRate": SAMPLE_RATE})
+    await socket.send_json({"type": "ready", "sampleRate": SAMPLE_RATE, "silence": segmenter.silence})
     async for message in socket:
         if message.type == WSMsgType.TEXT:
-            if json.loads(message.data).get("type") == "reset":
+            try:
+                body = json.loads(message.data)
+                kind = body.get("type")
+            except (ValueError, AttributeError):
+                continue
+            if kind == "reset":
                 speaking = segmenter.speaking
                 segmenter.reset()
                 if speaking:
                     await socket.send_json({"type": "speech_end"})
+            elif kind == "vad":
+                try:
+                    segmenter.set_silence(parse_silence(body.get("silence")))
+                    await socket.send_json({"type": "vad", "silence": segmenter.next_silence})
+                except ValueError as error:
+                    await socket.send_json({"type": "error", "code": "invalid_config", "message": str(error)})
             continue
         if message.type != WSMsgType.BINARY:
             break
@@ -364,7 +401,7 @@ async def listen(request: web.Request) -> web.WebSocketResponse:
 
 
 hub = Hub(resolve=resolve, pcm16=pcm16, tts_pool=tts_pool, stt_pool=stt_pool, transcribe=transcribe,
-          make_segmenter=lambda: Segmenter(vad_config(), VAD_PREROLL_MS))
+          make_segmenter=new_segmenter, parse_silence=parse_silence)
 
 app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
 app.add_routes(

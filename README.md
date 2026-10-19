@@ -34,9 +34,15 @@ Every request needs `Authorization: Bearer $VOICE_TOKEN` (on WebSocket upgrades 
     `sampleRate`. The PCM may start at an odd offset; copy it before viewing it as `Int16Array`.
   - Requests run in order, one at a time per socket, as fast as the engine generates. A cancelled request gets
     `done` with `cancelled: true` and no further chunks.
-- `WS /listen`: binary frames of 16 kHz mono PCM16LE microphone audio, text frame `{"type": "reset"}`; replies
-  `{"type": "ready", "sampleRate"}`, `{"type": "speech_start"}`, `{"type": "speech_end"}`,
-  `{"type": "final", "text", "ms"}`. Utterances keep 750 ms of audio before the detected speech start.
+- `WS /listen[?silence=<s>]`: binary frames of 16 kHz mono PCM16LE microphone audio; text frames
+  `{"type": "reset"}` and `{"type": "vad", "silence": <s>}`; replies `{"type": "ready", "sampleRate", "silence"}`,
+  `{"type": "speech_start"}`, `{"type": "speech_end"}`, `{"type": "final", "text", "ms"}`. Utterances keep 750 ms of
+  audio before the detected speech start.
+- End-of-speech pause, per connection on `/listen` and `/room`: `{"type": "vad", "silence": <seconds>}` (0.3-2.0)
+  sets how long a pause ends an utterance, from the connection's next utterance on (an utterance in progress keeps
+  the old value). Reply `{"type": "vad", "silence"}`; out of range or not a number:
+  `{"type": "error", "code": "invalid_config", "message"}`. `?silence=<seconds>` sets it at connect (invalid: HTTP 400
+  `{"code": "invalid_config", "message"}`). Default: `VOICE_VAD_SILENCE` (0.8).
 
 - `WS /room`: voice rooms, see below.
 
@@ -84,7 +90,7 @@ One owner-controlled speech producer, many listeners, and people talking to each
 | `VOICE_POCKET_THREADS` | `2` | PyTorch threads for Pocket TTS |
 | `VOICE_TTS_STEPS` | `5` | Supertonic denoising steps |
 | `VOICE_VAD_THRESHOLD` | `0.5` | Silero speech threshold |
-| `VOICE_VAD_SILENCE` | `0.8` | seconds of silence that end an utterance |
+| `VOICE_VAD_SILENCE` | `0.8` | seconds of silence that end an utterance (clients may override: `vad` message) |
 | `VOICE_VAD_PREROLL_MS` | `750` | audio kept before the detected speech start |
 | `VOICE_ROOM_MAX_ROOMS`, `VOICE_ROOM_MAX_CONNECTIONS`, `VOICE_ROOM_MAX_TOTAL_CONNECTIONS`, `VOICE_ROOM_MAX_PUBLISHERS`, `VOICE_ROOM_MAX_PENDING` | 32, 16, 128, 8, 32 | room limits |
 | `VOICE_ROOM_HUMAN_QUEUE_S`, `VOICE_ROOM_MAX_BACKLOG_BYTES`, `VOICE_ROOM_SEND_TIMEOUT_S` | 1.0, 4194304, 10 | per-connection backpressure |

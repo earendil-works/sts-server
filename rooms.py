@@ -15,6 +15,9 @@ Client -> service
           a 2 s burst: frames dropped (error mic_rate), and after 10 s of excess the socket closes (1008). The
           connection becomes a publisher: its own VAD + Parakeet state, and its audio is relayed to everyone else.
   text    {"type": "reset"}                                  reset this connection's VAD
+          {"type": "vad", "silence"}                         pause that ends an utterance for this connection,
+                                                             0.3-2.0 s, from its next utterance on; reply
+                                                             {"type": "vad", "silence"} (also ?silence= on connect)
           {"type": "config", "engine"?, "voice"?, "speed"?}  owner: room TTS settings (rules as POST /speak)
           {"type": "speak", "id", "text"}                    owner: queue an utterance; id [A-Za-z0-9_-]{1,64} is
                                                              stable, repeats (pending, playing or among the room's
@@ -134,6 +137,7 @@ class Connection:
         self.closed = False
         self.closing: asyncio.Future | None = None
         self.segmenter = None
+        self.silence: float | None = None  # end-of-speech pause for this connection's VAD; None: service default
         self.decoding: asyncio.Future | None = None
         self.talking = False
         self.bucket = hub.limits.mic_burst_s
@@ -357,10 +361,11 @@ class Room:
 
 
 class Hub:
-    def __init__(self, *, resolve, pcm16, tts_pool, stt_pool, transcribe, make_segmenter, limits: Limits | None = None):
+    def __init__(self, *, resolve, pcm16, tts_pool, stt_pool, transcribe, make_segmenter, parse_silence,
+                 limits: Limits | None = None):
         self.resolve, self.pcm16 = resolve, pcm16
         self.tts_pool, self.stt_pool, self.transcribe = tts_pool, stt_pool, transcribe
-        self.make_segmenter = make_segmenter
+        self.make_segmenter, self.parse_silence = make_segmenter, parse_silence
         self.limits = limits or Limits()
         self.rooms: dict[str, Room] = {}
         self.counter = itertools.count(1)
@@ -376,6 +381,12 @@ class Hub:
         name = unquote(headers.get("X-Participant-Name", "")).strip()[:64] or pid
         if not ROOM_PATTERN.match(room_id) or not ID_PATTERN.match(pid) or role not in ("owner", "guest"):
             return http_error(400, "invalid_identity", "missing or invalid X-Room / X-Participant-* headers")
+        silence = None
+        if "silence" in request.query:
+            try:
+                silence = self.parse_silence(request.query["silence"])
+            except ValueError as error:
+                return http_error(400, "invalid_config", str(error))
         room = self.rooms.get(room_id)
         limits = self.limits
         if room is None and len(self.rooms) >= limits.max_rooms:
@@ -393,6 +404,7 @@ class Hub:
             room = self.rooms[room_id] = Room(self, room_id)
         connection = Connection(self, room, socket, pid, name, role)
         connection.transport = request.transport
+        connection.silence = silence
         first_of_participant = not any(c.id == pid for c in room.connections)
         room.connections.append(connection)
         sender = asyncio.ensure_future(connection.sender())
@@ -449,6 +461,14 @@ class Hub:
                 if speaking:
                     self.on_speech(connection, "speech_end", None)
             return
+        if kind == "vad":
+            try:
+                connection.silence = self.parse_silence(body.get("silence"))
+            except ValueError as error:
+                return connection.error("invalid_config", str(error))
+            if connection.segmenter is not None:
+                connection.segmenter.set_silence(connection.silence)
+            return connection.send_json({"type": "vad", "silence": connection.silence})
         if kind not in ("config", "speak", "cancel"):
             return connection.error("invalid_message", "unknown message type")
         if connection.role != "owner":
@@ -482,7 +502,7 @@ class Hub:
         if connection.segmenter is None:
             if room.publishers() >= self.limits.max_publishers_per_room:
                 return connection.error("too_many_publishers", "too many microphones in this room")
-            connection.segmenter = self.make_segmenter()
+            connection.segmenter = self.make_segmenter(connection.silence)
         if not connection.allow_mic(len(data) / 2 / MIC_RATE):
             return
         relayed = frame(KIND_HUMAN, connection.id, data)

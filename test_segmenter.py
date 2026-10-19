@@ -1,9 +1,13 @@
-"""Deterministic pre-roll test for segmenter.py. Run in the image: docker run --rm p2-voice python test_segmenter.py
+"""Deterministic tests for segmenter.py. Run in the image: docker run --rm sts-server python test_segmenter.py
 
+Pre-roll test:
 Builds 16 kHz audio: 1.5 s of silence, a quiet word (-30 dB, too quiet to trigger Silero), a 150 ms pause, a
 normal sentence, 2 s of silence (Supertonic 3 voice F1, fixed seed). Without pre-roll Parakeet misses the first word;
 with 750 ms the utterance reaches back past its onset, is a contiguous slice of the input (no duplicated samples),
 and Parakeet hears the first word.
+
+End-of-speech pause test: three sentences separated by 1.0 s pauses. The default 0.8 s splits at every pause, 1.5 s
+keeps one utterance, and set_silence(1.5) during the first sentence applies from the next utterance on.
 """
 
 import os
@@ -45,12 +49,59 @@ def trim(audio: np.ndarray) -> np.ndarray:
     return audio[loud[0] : loud[-1] + 1]
 
 
-def run(audio: np.ndarray, preroll_ms: float) -> list[np.ndarray]:
+def run(audio: np.ndarray, preroll_ms: float, silence: float | None = None,
+        change: tuple[int, float] | None = None) -> list[np.ndarray]:
     segmenter = Segmenter(config(), preroll_ms)
+    if silence is not None:
+        segmenter.set_silence(silence)
     utterances = []
     for offset in range(0, len(audio), 1600):  # 100 ms frames, like the browser
+        if change and offset == change[0]:
+            assert segmenter.speaking, "the change should arrive mid-utterance"
+            segmenter.set_silence(change[1])
         utterances += [u for event, u in segmenter.accept(audio[offset : offset + 1600]) if u is not None]
     return utterances
+
+
+def locate(audio: np.ndarray, u: np.ndarray) -> int:
+    """Start of u in audio; u must be a contiguous slice (no duplicated or missing samples)."""
+    head = u[:1024]
+    candidates = np.flatnonzero(np.abs(audio[: len(audio) - len(u) + 1] - head[0]) < 1e-7)
+    for start in candidates:
+        if np.array_equal(audio[start : start + len(u)], u):
+            return int(start)
+    raise AssertionError("utterance is not a contiguous slice of the input")
+
+
+def pause_test(tts: Supertonic) -> None:
+    rng = np.random.default_rng(2)
+    say = lambda text: trim(resample(tts.sentence(text, "F1", 1.05), tts.sample_rate))
+    a, b, c = say("Open the settings page."), say("Then pick a voice."), say("Save it when you are done.")
+    pause = np.zeros(SR)  # 1.0 s
+    audio = np.concatenate([np.zeros(SR), a, pause, b, pause, c, np.zeros(2 * SR)]).astype(np.float32)
+    audio += rng.normal(0, 0.0005, len(audio)).astype(np.float32)
+    starts = [SR, SR + len(a) + SR, SR + len(a) + SR + len(b) + SR]
+    for silence, expected in ((None, 3), (0.8, 3), (1.5, 1)):
+        utterances = run(audio, 750, silence)
+        positions = [locate(audio, u) for u in utterances]
+        print(f"silence {silence or 'default'}: {len(utterances)} utterances at "
+              f"{[round(p / SR, 2) for p in positions]} s")
+        assert len(utterances) == expected, f"silence {silence}: {len(utterances)} utterances, expected {expected}"
+    mid_a = (SR + len(a) // 2) // 1600 * 1600
+    utterances = run(audio, 750, None, (mid_a, 1.5))
+    positions = [locate(audio, u) for u in utterances]
+    print(f"set_silence(1.5) mid-sentence: {len(utterances)} utterances at {[round(p / SR, 2) for p in positions]} s")
+    assert len(utterances) == 2, f"{len(utterances)} utterances, expected [a] [b + c]"
+    first, second = positions
+    assert first <= starts[0] < first + len(utterances[0]) < starts[1], "first utterance should be sentence a"
+    assert second <= starts[1] and second + len(utterances[1]) > starts[2] + len(c) // 2, "b and c should be one"
+    for bad in (0.2, 2.5, float("nan")):
+        try:
+            Segmenter(config(), 750).set_silence(bad)
+            raise AssertionError(f"accepted silence {bad}")
+        except ValueError:
+            pass
+    print("pause ok")
 
 
 def main() -> int:
@@ -84,6 +135,8 @@ def main() -> int:
     assert start750 <= onset, "pre-roll did not reach the first word"
     assert start0 - start750 > 0, "pre-roll added nothing"
     assert text750.lower().startswith("okay"), f"first word missing: {text750!r}"
+    print("pre-roll ok")
+    pause_test(tts)
     print("ok")
     return 0
 

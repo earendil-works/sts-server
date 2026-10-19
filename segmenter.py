@@ -5,12 +5,18 @@ sherpa-onnx starts a segment 2 VAD windows + min_speech_duration before the wind
 trigger detection is lost. The segmenter keeps a rolling copy of recent audio and, when speech is detected, extends
 the segment so it starts `preroll_ms` before the detection point. Audio sherpa already kept is not duplicated, and
 the pre-roll never reaches back into the previous utterance.
+
+The end-of-speech pause (min_silence_duration) can change per connection with set_silence(). sherpa's detector
+cannot be reconfigured, so the segmenter builds a new one at the next point outside an utterance; sample indices stay
+continuous through an offset.
 """
 
 import numpy as np
 import sherpa_onnx
 
 WINDOW = 512
+MIN_SILENCE_S = 0.3
+MAX_SILENCE_S = 2.0
 
 
 class Segmenter:
@@ -20,14 +26,32 @@ class Segmenter:
         self.preroll = int(self.sample_rate * max(0.0, preroll_ms) / 1000)
         self.vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=60)
         self.keep = self.preroll + self.sample_rate  # rolling history length; must cover sherpa's own look-back
+        self.next_silence: float | None = None  # pending set_silence(), survives reset()
         self.reset()
+
+    @property
+    def silence(self) -> float:
+        return self.config.silero_vad.min_silence_duration
+
+    def set_silence(self, seconds: float) -> None:
+        """Pause that ends an utterance, 0.3-2.0 s. Applies from the next utterance on."""
+        if not MIN_SILENCE_S <= seconds <= MAX_SILENCE_S:
+            raise ValueError(f"silence must be {MIN_SILENCE_S}-{MAX_SILENCE_S} s")
+        self.next_silence = seconds
+
+    def apply_silence(self) -> None:
+        self.config.silero_vad.min_silence_duration = self.next_silence
+        self.next_silence = None
+        self.vad = sherpa_onnx.VoiceActivityDetector(self.config, buffer_size_in_seconds=60)
+        self.base = self.fed  # the new detector counts from 0
 
     def reset(self) -> None:
         self.vad.reset()
+        self.base = 0  # absolute index of the detector's sample 0
         self.pending = np.zeros(0, dtype=np.float32)
         self.history = np.zeros(0, dtype=np.float32)
         self.history_start = 0  # absolute index of history[0]
-        self.fed = 0  # samples given to the VAD since the last reset; equals sherpa's absolute buffer index
+        self.fed = 0  # samples given to the VAD since the last reset (absolute index)
         self.speaking = False
         self.snapshot: tuple[int, int, np.ndarray] | None = None  # (detection index, start index, audio)
         self.previous_end = 0
@@ -39,6 +63,8 @@ class Segmenter:
         while len(self.pending) >= WINDOW:
             window = self.pending[:WINDOW]
             self.pending = self.pending[WINDOW:]
+            if self.next_silence is not None and not self.speaking:
+                self.apply_silence()
             self.vad.accept_waveform(window)
             self.fed += WINDOW
             self.history = np.concatenate([self.history, window])
@@ -52,7 +78,7 @@ class Segmenter:
                 events.append(("speech_start", None))
             while not self.vad.empty():
                 segment = self.vad.front
-                start = segment.start
+                start = self.base + segment.start
                 audio = np.array(segment.samples, dtype=np.float32)
                 self.vad.pop()
                 self.speaking = False
