@@ -129,6 +129,104 @@ def stall_test(tts: Supertonic) -> None:
     print("stall ok")
 
 
+def partial_test(tts: Supertonic) -> None:
+    """partial() is the utterance so far: it grows while speech goes on, the final utterance continues it, and it is
+    None outside an utterance. Its text mid-sentence already has the first words (what a room's interim says)."""
+    rng = np.random.default_rng(5)
+    sentence = trim(resample(tts.sentence("Wait, use the other file instead.", "M1", 1.05, "en"), tts.sample_rate))
+    audio = np.concatenate([np.zeros(SR), sentence, np.zeros(2 * SR)]).astype(np.float32)
+    audio += rng.normal(0, 0.0005, len(audio)).astype(np.float32)
+    segmenter = Segmenter(config(), 750)
+    assert segmenter.partial() is None
+    lengths, mid, final = [], None, None
+    for offset in range(0, len(audio), 1600):
+        for event, u in segmenter.accept(audio[offset : offset + 1600]):
+            if u is not None:
+                final = u
+        part = segmenter.partial()
+        if part is not None:
+            lengths.append(len(part))
+            if mid is None and offset >= SR + len(sentence) // 2:
+                mid = part
+    assert final is not None and mid is not None, "one utterance, in progress at its middle"
+    assert lengths == sorted(lengths), "partial() only grows"
+    assert segmenter.partial() is None and segmenter.utterances == 1
+    start = locate(audio, mid)
+    assert start <= SR and np.array_equal(audio[start : start + len(mid)], mid), "partial is a slice from the onset"
+    from server import transcribe  # noqa: E402
+
+    heard = transcribe(mid)
+    print(f"partial at the middle: {len(mid) / SR:.2f} s, heard {heard!r}")
+    assert heard.lower().startswith("wait"), heard
+    print("partial ok")
+
+
+def interim_test() -> None:
+    """A room connection gets interims while it speaks, at most one decode in flight, none after its final."""
+    import asyncio
+
+    from rooms import Hub, Limits
+
+    class Segmenter:  # a scripted VAD: speaking for the first 2 s of audio, then a final
+        def __init__(self):
+            self.speaking, self.utterances, self.since_start, self.fed = False, 0, 0, 0
+
+        def partial(self):
+            return np.zeros(self.since_start, dtype=np.float32) if self.speaking else None
+
+        def accept(self, samples):
+            self.fed += len(samples)
+            if not self.speaking and self.fed <= 2 * SR:
+                self.speaking, self.utterances, self.since_start = True, self.utterances + 1, 0
+                return [("speech_start", None)]
+            if self.speaking and self.fed > 2 * SR:
+                self.speaking = False
+                return [("speech_end", np.zeros(SR, dtype=np.float32))]
+            if self.speaking:
+                self.since_start += len(samples)
+            return []
+
+    class Connection:
+        def __init__(self):
+            self.segmenter, self.sent, self.interim_busy, self.interim_at = Segmenter(), [], False, 0
+            self.decoding, self.talking, self.closed, self.id = None, False, False, "a"
+
+        def send_json(self, message):
+            self.sent.append(message)
+
+    class Room:
+        def broadcast(self, message, skip=None):
+            pass
+
+    async def run() -> list[dict]:
+        decodes = []
+
+        def transcribe(samples):
+            decodes.append(len(samples))
+            return f"words {len(samples)}"
+
+        hub = Hub(resolve=None, pcm16=None, tts_pool=None, stt_pool=None, transcribe=transcribe,
+                  make_segmenter=None, parse_silence=None, resolve_language=None,
+                  limits=Limits(interim_interval_s=0.4, interim_max_s=6))
+        connection = Connection()
+        connection.room = Room()
+        for _ in range(30):  # 3 s in 100 ms frames, as the browser sends
+            for event, utterance in connection.segmenter.accept(np.zeros(1600, dtype=np.float32)):
+                hub.on_speech(connection, event, utterance)
+            hub.maybe_interim(connection)
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        return connection.sent
+
+    sent = asyncio.run(run())
+    kinds = [message["type"] for message in sent]
+    print(f"interim: {kinds}")
+    assert kinds[0] == "speech_start" and "interim" in kinds, kinds
+    assert kinds.index("final") == len(kinds) - 1, "nothing after the final"
+    assert kinds.count("interim") <= 5, "one every 0.4 s over the 2 s utterance"
+    print("interim ok")
+
+
 def main() -> int:
     np.random.seed(7)
     tts = Supertonic()
@@ -163,6 +261,8 @@ def main() -> int:
     print("pre-roll ok")
     pause_test(tts)
     stall_test(tts)
+    partial_test(tts)
+    interim_test()
     print("ok")
     return 0
 

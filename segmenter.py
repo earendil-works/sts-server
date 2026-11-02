@@ -9,6 +9,9 @@ the pre-roll never reaches back into the previous utterance.
 If the client stops sending in the middle of an utterance, the server calls flush() after the pause plus a margin
 (stalled()), so the utterance still ends on time instead of merging with the next one.
 
+While an utterance is in progress, partial() returns its audio so far (from the same point the pre-roll would
+start it), so the room can decode interim text before the utterance ends.
+
 The end-of-speech pause (min_silence_duration) can change per connection with set_silence(). sherpa's detector
 cannot be reconfigured, so the segmenter builds a new one at the next point outside an utterance; sample indices stay
 continuous through an offset.
@@ -21,6 +24,7 @@ WINDOW = 512
 MIN_SILENCE_S = 0.3
 MAX_SILENCE_S = 2.0
 STALL_MARGIN_S = 0.3
+LOOKBACK = 2 * WINDOW + 2400  # sherpa's own look-back at detection (2 windows + min_speech_duration), for partial()
 
 
 class Segmenter:
@@ -31,6 +35,7 @@ class Segmenter:
         self.vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=60)
         self.keep = self.preroll + self.sample_rate  # rolling history length; must cover sherpa's own look-back
         self.next_silence: float | None = None  # pending set_silence(), survives reset()
+        self.utterances = 0  # utterances started so far (never reset): tells a stale interim from a current one
         self.reset()
 
     @property
@@ -59,6 +64,12 @@ class Segmenter:
         self.speaking = False
         self.snapshot: tuple[int, int, np.ndarray] | None = None  # (detection index, start index, audio)
         self.previous_end = 0
+        self.current: list[np.ndarray] | None = None  # the utterance in progress so far, for partial()
+        self.since_start = 0  # samples fed since speech was detected
+
+    def partial(self) -> np.ndarray | None:
+        """The audio of the utterance in progress so far; None outside an utterance."""
+        return np.concatenate(self.current) if self.current else None
 
     def stalled(self, idle_s: float) -> bool:
         """Mid-utterance and no audio for longer than the end-of-speech pause (plus a margin)."""
@@ -93,9 +104,16 @@ class Segmenter:
                 drop = len(self.history) - self.keep
                 self.history = self.history[drop:]
                 self.history_start += drop
+            if self.speaking and self.current is not None:
+                self.current.append(window)
+                self.since_start += WINDOW
             if self.vad.is_speech_detected() and not self.speaking:
                 self.speaking = True
+                self.utterances += 1
                 self.snapshot = (self.fed, self.history_start, self.history.copy())
+                begin = max(self.fed - self.preroll - LOOKBACK, self.history_start, self.previous_end)
+                self.current = [self.history[begin - self.history_start :].copy()]
+                self.since_start = 0
                 events.append(("speech_start", None))
             while not self.vad.empty():
                 segment = self.vad.front
@@ -103,6 +121,7 @@ class Segmenter:
                 audio = np.array(segment.samples, dtype=np.float32)
                 self.vad.pop()
                 self.speaking = False
+                self.current = None
                 events.append(("speech_end", self.extend(start, audio)))
                 self.previous_end = start + len(audio)
         return events

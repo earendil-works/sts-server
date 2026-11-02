@@ -39,7 +39,8 @@ WS   /listen[?silence=<s>]
                   replies: {"type": "ready", "sampleRate", "silence"}, {"type": "speech_start"},
                   {"type": "speech_end"}, {"type": "final", "text", "ms"}
 WS   /room     voice rooms: one owner-controlled speech producer, many listeners, relayed human microphones.
-                  Identity comes from headers set by p2. rooms.py's docstring specifies the protocol.
+                  Identity comes from headers set by p2. rooms.py's docstring specifies the protocol, including
+                  the interim text sent while an utterance is in progress.
 """
 
 import asyncio
@@ -86,6 +87,7 @@ if DEFAULT_VOICE not in engines[DEFAULT_ENGINE].voices:
     DEFAULT_VOICE = engines[DEFAULT_ENGINE].default_voice
 # Blocking work runs off the event loop: decoding in its own pool, so speech never waits behind synthesis.
 stt_pool = ThreadPoolExecutor(max_workers=2)
+interim_pool = ThreadPoolExecutor(max_workers=1)  # the rooms' interim text, apart so finals never wait behind it
 tts_pool = ThreadPoolExecutor(max_workers=4)
 
 
@@ -435,7 +437,8 @@ async def listen(request: web.Request) -> web.StreamResponse:
 
 
 hub = Hub(resolve=resolve, pcm16=pcm16, tts_pool=tts_pool, stt_pool=stt_pool, transcribe=transcribe,
-          make_segmenter=new_segmenter, parse_silence=parse_silence, resolve_language=resolve_language)
+          make_segmenter=new_segmenter, parse_silence=parse_silence, resolve_language=resolve_language,
+          interim_pool=interim_pool)
 
 app = web.Application(middlewares=[auth], client_max_size=64 * 1024)
 app.add_routes(

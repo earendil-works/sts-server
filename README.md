@@ -75,7 +75,10 @@ One owner-controlled speech producer, many listeners, and people talking to each
   get the current utterance in `welcome` and its remaining chunks.
 - Microphones: clients send 16 kHz PCM16 frames as on `/listen`. Each publishing connection has its own VAD and
   Parakeet; `speech_start`/`speech_end`/`final` go only to it (p2 posts finals as attributed chat messages), and
-  everyone gets `talking` events. The audio is relayed to all other participants, never back to the speaker's tabs.
+  everyone gets `talking` events. While an utterance is in progress the speaker also gets
+  `{"type": "interim", "text", "ms"}`: its audio so far decoded every `VOICE_INTERIM_MS` (400; 0 turns it off) over its
+  first `VOICE_INTERIM_MAX_S` (6) seconds, one decode at a time in a thread of its own, only when not empty and never
+  after the final. p2 uses it to stop the agent as soon as real words are heard, not on noise. The audio is relayed to all other participants, never back to the speaker's tabs.
 - Binary frames from the service: `kind u8, n u8, id, [pad to even], PCM16LE`; kind 1 = agent speech (id = utterance
   id, rate from `tts_start`), kind 2 = human (id = participant id, 16 kHz). Streams are not mixed: clients play each id
   on its own schedule.

@@ -41,6 +41,12 @@ Service -> client, text
   {"type": "talking", "participant", "on"}                         a publisher's VAD started/stopped hearing speech
   {"type": "speech_start"} {"type": "speech_end"} {"type": "final", "text", "ms"}
                                                                    only to the publishing connection (as /listen)
+  {"type": "interim", "text", "ms"}                                only to the publishing connection, while its
+                                                                   utterance is in progress: the text of its audio
+                                                                   so far, every VOICE_INTERIM_MS (400; 0: none) over
+                                                                   its first VOICE_INTERIM_MAX_S (6) seconds, only
+                                                                   when not empty, never after the utterance's final.
+                                                                   Lets a client tell real words from noise early.
   {"type": "error", "code", "message", "id"?}                      code: invalid_json, invalid_message, forbidden,
                                                                    invalid_id, invalid_text, invalid_config,
                                                                    too_many_pending, invalid_frame,
@@ -102,6 +108,8 @@ class Limits:
     max_backlog_bytes: int = env_int("VOICE_ROOM_MAX_BACKLOG_BYTES", 4 << 20)
     send_timeout_s: float = float(os.environ.get("VOICE_ROOM_SEND_TIMEOUT_S", "10"))
     recent_ids: int = 256
+    interim_interval_s: float = float(os.environ.get("VOICE_INTERIM_MS", "400")) / 1000
+    interim_max_s: float = float(os.environ.get("VOICE_INTERIM_MAX_S", "6"))
 
     def public(self) -> dict:
         return {
@@ -145,6 +153,8 @@ class Connection:
         self.watcher: asyncio.Future | None = None
         self.silence: float | None = None  # end-of-speech pause for this connection's VAD; None: service default
         self.decoding: asyncio.Future | None = None
+        self.interim_busy = False  # one interim decode at a time per connection
+        self.interim_at = 0  # the utterance's sample count at the last interim
         self.talking = False
         self.bucket = hub.limits.mic_burst_s
         self.bucket_time = time.monotonic()
@@ -378,9 +388,11 @@ class Room:
 
 class Hub:
     def __init__(self, *, resolve, pcm16, tts_pool, stt_pool, transcribe, make_segmenter, parse_silence,
-                 resolve_language, limits: Limits | None = None):
+                 resolve_language, limits: Limits | None = None, interim_pool=None):
         self.resolve, self.pcm16, self.resolve_language = resolve, pcm16, resolve_language
         self.tts_pool, self.stt_pool, self.transcribe = tts_pool, stt_pool, transcribe
+        # Interims decode in a pool of their own, so a final never waits behind one.
+        self.interim_pool = interim_pool or stt_pool
         self.make_segmenter, self.parse_silence = make_segmenter, parse_silence
         self.limits = limits or Limits()
         self.rooms: dict[str, Room] = {}
@@ -532,6 +544,34 @@ class Hub:
         samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
         for event, utterance in connection.segmenter.accept(samples):
             self.on_speech(connection, event, utterance)
+        self.maybe_interim(connection)
+
+    def maybe_interim(self, connection: Connection) -> None:
+        """Decodes the utterance in progress so far, when an interim is due (see the docstring)."""
+        segmenter, limits = connection.segmenter, self.limits
+        if limits.interim_interval_s <= 0 or not segmenter.speaking or connection.interim_busy:
+            return
+        heard = segmenter.since_start
+        interval = int(limits.interim_interval_s * MIC_RATE)
+        if heard < interval or heard > limits.interim_max_s * MIC_RATE or heard - connection.interim_at < interval:
+            return
+        audio = segmenter.partial()
+        if audio is None:
+            return
+        connection.interim_at = heard
+        connection.interim_busy = True
+        asyncio.ensure_future(self.decode_interim(connection, audio, segmenter.utterances))
+
+    async def decode_interim(self, connection: Connection, samples: np.ndarray, utterance: int) -> None:
+        started = time.monotonic()
+        try:
+            text = await asyncio.get_running_loop().run_in_executor(self.interim_pool, self.transcribe, samples)
+        finally:
+            connection.interim_busy = False
+        segmenter = connection.segmenter
+        # Only while the same utterance is still in progress: never after its final.
+        if text and segmenter.speaking and segmenter.utterances == utterance:
+            connection.send_json({"type": "interim", "text": text, "ms": round((time.monotonic() - started) * 1000)})
 
     async def watch(self, connection: Connection) -> None:
         """Ends an utterance whose audio stopped arriving (see Segmenter.flush)."""
@@ -547,6 +587,8 @@ class Hub:
     def on_speech(self, connection: Connection, event: str, utterance: np.ndarray | None) -> None:
         connection.send_json({"type": event})
         talking = event == "speech_start"
+        if talking:
+            connection.interim_at = 0
         if talking != connection.talking:
             connection.talking = talking
             connection.room.broadcast({"type": "talking", "participant": connection.id, "on": talking})
