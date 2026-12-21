@@ -1,10 +1,10 @@
 # sts-server
 
-Speech service for [p2](https://github.com/earendil-works/pi-private/tree/private/apps/p2)'s voice mode. It runs on
+Speech service for p2's and Pi Roam's voice mode. It runs on
 CPU only: speech to text with Silero VAD and Parakeet TDT 0.6B v3, and text to speech with selectable engines that
 stream audio while they generate. One Python process (aiohttp), one Docker image, models baked in at build time.
 
-| Engine | Id | Voices | Streams | First audio on slayer (i9-13900) | Real-time factor |
+| Engine | Id | Voices | Streams | First audio (i9-13900) | Real-time factor |
 |---|---|---|---|---|---|
 | Supertonic 3 (default) | `supertonic` | F1-F5, M1-M5; 31 languages | one chunk per sentence | ~220 ms | 0.11 |
 | Kyutai Pocket TTS | `pocket` | 21 English voices | ~80 ms chunks | ~50-80 ms | 0.17 |
@@ -115,14 +115,34 @@ docker run --rm sts-server python test_segmenter.py   # VAD pre-roll test
 docker run --rm -e VOICE_TOKEN=... -p 127.0.0.1:8011:8000 sts-server
 ```
 
-The image is about 3.8 GB (PyTorch CPU for Pocket TTS, models included) and needs no network at runtime. On slayer the
-service runs from `~/voice.mariozechner.at` (`docker-compose.yml` with caddy labels for https://voice.mariozechner.at,
-token in `.env`, never committed): build the image from a checkout of this repo, then `docker compose up -d` there.
-Browsers never reach the service directly; p2 proxies it for the signed-in owner.
+The image is about 3.8 GB (PyTorch CPU for Pocket TTS, models included) and needs no network at runtime.
+
+To run it for good, keep the token in an `.env` file (never committed) and start it with Docker Compose behind an https
+reverse proxy (Caddy, nginx, Traefik):
+
+```sh
+echo "VOICE_TOKEN=$(openssl rand -hex 32)" > .env
+cat > docker-compose.yml <<'YAML'
+services:
+  speech:
+    image: sts-server
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8000:8000"
+YAML
+docker compose up -d
+curl -s http://127.0.0.1:8000/health   # {"ok": true}
+```
+
+Then route your domain to it (Caddy: `voice.example.com { reverse_proxy 127.0.0.1:8000 }`). Browsers never reach the
+service directly: the voice mode's server (p2, or Pi Roam's voice plugin) holds the token and proxies it for its signed-in
+people.
 
 ## Model and code licenses
 
-Models are downloaded during the image build and are not part of this repository.
+This repository's code is MIT licensed (`LICENSE`), but for `supertonic_helper.py`, vendored under its own MIT
+license. Models are downloaded during the image build and are not part of this repository.
 
 - Supertonic 3 (Supertone): model under OpenRAIL; `supertonic_helper.py` is vendored from
   [supertone-inc/supertonic](https://github.com/supertone-inc/supertonic) (MIT).

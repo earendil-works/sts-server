@@ -231,7 +231,7 @@ def main() -> int:
     np.random.seed(7)
     tts = Supertonic()
     word = trim(resample(tts.sentence("Okay.", "F1", 1.05, "en"), tts.sample_rate)) * 0.03  # about -30 dB
-    rest = trim(resample(tts.sentence("Deploy the voice service to slayer now.", "F1", 1.05, "en"), tts.sample_rate))
+    rest = trim(resample(tts.sentence("Deploy the voice service to the server now.", "F1", 1.05, "en"), tts.sample_rate))
     rng = np.random.default_rng(1)
     parts = [np.zeros(int(1.5 * SR)), word, np.zeros(int(0.15 * SR)), rest, np.zeros(2 * SR)]
     audio = np.concatenate(parts).astype(np.float32)

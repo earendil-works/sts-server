@@ -7,5 +7,5 @@
 - CPU only. Measure first-chunk latency and real-time factor before adding an engine; only real time or better.
 - Engines must not burn idle CPU: cap thread pools, disable ONNX Runtime spin-waiting.
 - Test: `docker build -t sts-server . && docker run --rm sts-server python test_segmenter.py`, plus a client test
-  against a side container for API changes. Heavy work runs on slayer, not on the phone.
+  against a side container for API changes. Heavy work (image builds, tests) runs on a build machine, not on a phone.
 - The live service at https://voice.mariozechner.at is switched only when the owner asks.
