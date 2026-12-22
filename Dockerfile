@@ -3,7 +3,7 @@ FROM python:3.12-slim
 
 RUN pip install --no-cache-dir sherpa-onnx==1.13.8 onnxruntime==1.31.0 numpy==2.5.4 aiohttp==3.14.5 \
 	kokoro-onnx==0.6.1 soundfile==0.13.1
-RUN pip install --no-cache-dir torch==2.14.1 pocket-tts==3.3.0 --extra-index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir torch==2.14.1 pocket-tts==3.3.0 'tokenizers<1' --extra-index-url https://download.pytorch.org/whl/cpu
 
 # Speech to text: Silero VAD + Parakeet TDT 0.6B v3 (int8).
 ADD https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx /models/silero_vad.onnx
