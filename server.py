@@ -227,7 +227,10 @@ async def speak(request: web.Request) -> web.Response:
     def render() -> bytes:
         return b"".join(pcm16(chunk) for chunk in engine.stream(text, voice, speed, threading.Event(), language))
 
-    pcm = await asyncio.get_running_loop().run_in_executor(tts_pool, render)
+    try:
+        pcm = await asyncio.get_running_loop().run_in_executor(tts_pool, render)
+    except Exception as error:
+        return web.json_response({"error": str(error) or "synthesis failed"}, status=500)
     out = io.BytesIO()
     with wave.open(out, "wb") as file:
         file.setnchannels(1)
@@ -379,20 +382,34 @@ async def listen(request: web.Request) -> web.StreamResponse:
     # Finals go out in utterance order even when a later one decodes faster.
     decoding: asyncio.Future | None = None
 
-    async def decode(samples: np.ndarray, previous: asyncio.Future | None) -> None:
+    async def decode(samples: np.ndarray | None, previous: asyncio.Future | None) -> None:
         started = time.monotonic()
-        text = await loop.run_in_executor(stt_pool, transcribe, samples)
+        text = ""
+        failed = False
+        if samples is not None:
+            try:
+                text = await loop.run_in_executor(stt_pool, transcribe, samples)
+            except Exception as error:
+                failed = True
+                print(f"listen: stt failed: {error}", flush=True)
         if previous is not None:
-            await previous
-        if not socket.closed:
-            ms = round((time.monotonic() - started) * 1000)
-            await socket.send_json({"type": "final", "text": text, "ms": ms})
+            try:
+                await previous
+            except Exception:
+                pass
+        if socket.closed:
+            return
+        if failed:
+            await socket.send_json({"type": "error", "code": "transcription_failed", "message": "transcription failed"})
+        ms = round((time.monotonic() - started) * 1000) if samples is not None else 0
+        await socket.send_json({"type": "final", "text": text, "ms": ms})
 
     async def emit(events: list) -> None:
         nonlocal decoding
         for event, utterance in events:
-            await socket.send_json({"type": event})
-            if utterance is not None:
+            if not socket.closed:
+                await socket.send_json({"type": event})
+            if event == "speech_end":
                 decoding = asyncio.ensure_future(decode(utterance, decoding))
 
     last_audio = time.monotonic()
@@ -418,7 +435,7 @@ async def listen(request: web.Request) -> web.StreamResponse:
                     speaking = segmenter.speaking
                     segmenter.reset()
                     if speaking:
-                        await socket.send_json({"type": "speech_end"})
+                        await emit([("speech_end", None)])
                 elif kind == "vad":
                     try:
                         segmenter.set_silence(parse_silence(body.get("silence")))
@@ -428,6 +445,10 @@ async def listen(request: web.Request) -> web.StreamResponse:
                 continue
             if message.type != WSMsgType.BINARY:
                 break
+            if len(message.data) % 2:
+                if not socket.closed:
+                    await socket.send_json({"type": "error", "code": "invalid_frame", "message": "microphone frames must have even byte length"})
+                continue
             last_audio = time.monotonic()
             samples = np.frombuffer(message.data, dtype="<i2").astype(np.float32) / 32768.0
             await emit(segmenter.accept(samples))
