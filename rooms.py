@@ -50,7 +50,8 @@ Service -> client, text
   {"type": "error", "code", "message", "id"?}                      code: invalid_json, invalid_message, forbidden,
                                                                    invalid_id, invalid_text, invalid_config,
                                                                    too_many_pending, invalid_frame,
-                                                                   too_many_publishers, mic_rate
+                                                                   too_many_publishers, mic_rate,
+                                                                   transcription_failed
 
 Service -> client, binary: kind u8, n u8, id (n ASCII bytes), one zero pad byte if 2 + n is odd, PCM16LE mono.
   The PCM offset 2 + n + ((2 + n) & 1) is even, so `new Int16Array(buffer, offset)` works directly.
@@ -566,11 +567,15 @@ class Hub:
         started = time.monotonic()
         try:
             text = await asyncio.get_running_loop().run_in_executor(self.interim_pool, self.transcribe, samples)
+        except Exception as error:
+            print(f"room {connection.room.id}: {connection.id}/{connection.connection_id} interim stt failed: {error}",
+                  flush=True)
+            return
         finally:
             connection.interim_busy = False
         segmenter = connection.segmenter
         # Only while the same utterance is still in progress: never after its final.
-        if text and segmenter.speaking and segmenter.utterances == utterance:
+        if segmenter is not None and text and segmenter.speaking and segmenter.utterances == utterance:
             connection.send_json({"type": "interim", "text": text, "ms": round((time.monotonic() - started) * 1000)})
 
     async def watch(self, connection: Connection) -> None:
@@ -592,12 +597,28 @@ class Hub:
         if talking != connection.talking:
             connection.talking = talking
             connection.room.broadcast({"type": "talking", "participant": connection.id, "on": talking})
-        if utterance is not None:
+        if event == "speech_end":
             connection.decoding = asyncio.ensure_future(self.decode(connection, utterance, connection.decoding))
 
-    async def decode(self, connection: Connection, samples: np.ndarray, previous: asyncio.Future | None) -> None:
+    async def decode(self, connection: Connection, samples: np.ndarray | None, previous: asyncio.Future | None) -> None:
         started = time.monotonic()
-        text = await asyncio.get_running_loop().run_in_executor(self.stt_pool, self.transcribe, samples)
+        text = ""
+        failed = False
+        if samples is not None:
+            try:
+                text = await asyncio.get_running_loop().run_in_executor(self.stt_pool, self.transcribe, samples)
+            except Exception as error:
+                failed = True
+                print(f"room {connection.room.id}: {connection.id}/{connection.connection_id} stt failed: {error}",
+                      flush=True)
         if previous is not None:
-            await previous
-        connection.send_json({"type": "final", "text": text, "ms": round((time.monotonic() - started) * 1000)})
+            try:
+                await previous
+            except Exception:
+                pass
+        if connection.closed:
+            return
+        if failed:
+            connection.error("transcription_failed", "transcription failed")
+        ms = round((time.monotonic() - started) * 1000) if samples is not None else 0
+        connection.send_json({"type": "final", "text": text, "ms": ms})
