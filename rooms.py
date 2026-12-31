@@ -568,7 +568,7 @@ class Hub:
         try:
             text = await asyncio.get_running_loop().run_in_executor(self.interim_pool, self.transcribe, samples)
         except Exception as error:
-            print(f"room {connection.room.id}: {connection.id}/{connection.connection_id} interim stt failed: {error}",
+            print(f"room {getattr(connection.room, 'id', '?')}: {connection.id}/{connection.connection_id} interim stt failed: {error}",
                   flush=True)
             return
         finally:
@@ -609,7 +609,7 @@ class Hub:
                 text = await asyncio.get_running_loop().run_in_executor(self.stt_pool, self.transcribe, samples)
             except Exception as error:
                 failed = True
-                print(f"room {connection.room.id}: {connection.id}/{connection.connection_id} stt failed: {error}",
+                print(f"room {getattr(connection.room, 'id', '?')}: {connection.id}/{connection.connection_id} stt failed: {error}",
                       flush=True)
         if previous is not None:
             try:
